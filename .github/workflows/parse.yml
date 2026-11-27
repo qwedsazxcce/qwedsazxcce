@@ -1,0 +1,40 @@
+name: parse
+on:
+  workflow_dispatch:
+    inputs:
+      page: {description: 'public folder url', required: true}
+jobs:
+  parse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Fetch page
+        env: {PAGE: '${{ inputs.page }}'}
+        run: |
+          curl -sL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0" "$PAGE" -o page.html -w "http=%{http_code} size=%{size_download}\n"
+          grep -c "cloudSettings" page.html || true
+      - name: Parse cloudSettings
+        run: |
+          python3 - <<'PY'
+import json,re
+h=open('page.html',encoding='utf-8',errors='ignore').read()
+m=h.find('window.cloudSettings =')
+print('marker',m)
+if m<0:
+    print(h[:500]); raise SystemExit
+s=h[m+len('window.cloudSettings ='):]
+e=s.find(';</script>')
+raw=s[:e].strip().replace('\\/','/')
+d=json.loads(raw)
+print('keys',list(d.keys()))
+print('dispatcher',d.get('dispatcher',{}).get('weblink_get'))
+print('request', {k:v for k,v in d.get('request',{}).items() if k in ('weblink','folder','sort')})
+def walk(o,p=''):
+    if isinstance(o,dict):
+        for k,v in o.items():
+            if k in ('name','size','weblink','type') and isinstance(v,(str,int)): print(p+'/'+k, v)
+            walk(v,p+'/'+k)
+    elif isinstance(o,list):
+        for i,v in enumerate(o[:50]): walk(v,p+f'[{i}]')
+walk(d)
+PY
