@@ -16,6 +16,14 @@ jobs:
           PAGE: ${{ inputs.page }}
         run: |
           curl -sL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0" "$PAGE" -o page.html -w "http=%{http_code} size=%{size_download}\n"
-          grep -c cloudSettings page.html || true
-      - name: Parse
-        run: python3 .github/scripts/parse.py page.html
+          echo "weblink count: $(grep -o weblink page.html | wc -l)"
+          echo "nextdata count: $(grep -o __NEXT_DATA__ page.html | wc -l)"
+          echo "rsc count: $(grep -o self.__next page.html | wc -l)"
+          grep -o 'window\.[A-Za-z_]* *=' page.html | sort -u | head -20
+      - name: Probe API
+        run: |
+          for u in "https://cloud.mail.ru/api/v2/folder?weblink=Jqy6/qLysFcJbF" "https://cloud.mail.ru/api/v2/batch?weblink=Jqy6/qLysFcJbF"; do
+            echo "== $u"; curl -s -m 20 -A "Mozilla/5.0" "$u" -w "\nhttp=%{http_code} size=%{size_download}\n" | head -c 1200; echo
+          done
+          echo "== POST batch"
+          curl -s -m 20 -X POST -H 'Content-Type: application/json' -A "Mozilla/5.0" -d '{"weblink":"Jqy6/qLysFcJbF"}' "https://cloud.mail.ru/api/v2/batch" -w "\nhttp=%{http_code} size=%{size_download}\n" | head -c 1500
