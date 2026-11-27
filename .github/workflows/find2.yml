@@ -1,0 +1,13 @@
+name: find2
+on:
+  workflow_dispatch:
+jobs:
+  find2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch search
+        run: |
+          curl -sL -m 40 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0" "https://files.rg-adguard.net/search?q=Windows+Server+2019+17763.9487" -o s.html -w "http=%{http_code} size=%{size_download}\n"
+      - name: Parse
+        run: python3 .github/scripts/find2.py
