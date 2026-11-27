@@ -48,6 +48,6 @@ jobs:
         env: {GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}', TAG: '${{ inputs.tag }}'}
         run: |
           set -euo pipefail
-          gh release create "$TAG" --title "$TAG" --notes-file SHA256SUMS || true
-          gh release upload "$TAG" ./*.7z.* SHA256SUMS --clobber
-          gh release view "$TAG" --json assets -q '.assets[].name'
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file SHA256SUMS || true
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" ./*.7z.* SHA256SUMS --clobber
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'
