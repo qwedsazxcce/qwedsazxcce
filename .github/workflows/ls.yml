@@ -21,13 +21,4 @@ jobs:
           WL: ${{ inputs.weblink }}
         run: |
           curl -s -m 30 -A "Mozilla/5.0" "https://cloud.mail.ru/api/v2/dispatcher" -o d.json -w "http=%{http_code}\n"
-          python3 - <<'EOF'
-import json,urllib.parse,subprocess
-d=json.load(open("d.json"))["body"]
-base=d["weblink_get"][0]["url"]
-print("BASE",base)
-wl="Jqy6/qLysFcJbF/en_windows_11_enterprise_ltsc_2024_with_update_26100.9974_aio_4in1_x64_v26.11.13_by_adguard.iso"
-url=base.rstrip("/")+"/"+urllib.parse.quote(wl,safe="/")
-print("URL",url)
-print(subprocess.run(["curl","-sI","-m","20","-A","Mozilla/5.0","-r","0-1",url],capture_output=True,text=True).stdout[:400])
-EOF
+          python3 .github/scripts/probe.py "$WL/en_windows_11_enterprise_ltsc_2024_with_update_26100.9974_aio_4in1_x64_v26.11.13_by_adguard.iso"
