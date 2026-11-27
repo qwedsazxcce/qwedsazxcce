@@ -1,0 +1,53 @@
+name: relay
+on:
+  workflow_dispatch:
+    inputs:
+      url: {description: 'zip64 url', required: true}
+      filename: {description: 'filename', required: true}
+      tag: {description: 'release tag', required: true}
+permissions:
+  contents: write
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+      - name: Preflight speed
+        env: {URL: '${{ inputs.url }}'}
+        run: |
+          timeout 45 curl -sL -o /dev/null -w "preflight_speed=%{speed_download} bytes=%{size_download}\n" --max-time 40 "$URL" || true
+      - name: Install 7z
+        run: which 7z || which 7zz || (sudo apt-get update -qq && (sudo apt-get install -y 7zip || sudo apt-get install -y p7zip-full))
+      - name: Download
+        env: {URL: '${{ inputs.url }}', FILENAME: '${{ inputs.filename }}'}
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 6 --retry-all-errors --retry-delay 5 --connect-timeout 30 -o "$FILENAME" "$URL" -w "download_speed=%{speed_download} bytes=%{size_download}\n"
+          ls -l "$FILENAME"
+      - name: Verify zip
+        env: {FILENAME: '${{ inputs.filename }}'}
+        run: |
+          set -euo pipefail
+          unzip -tq "$FILENAME"
+          unzip -l "$FILENAME" | tail -20
+      - name: Make volumes
+        env: {FILENAME: '${{ inputs.filename }}'}
+        run: |
+          set -euo pipefail
+          Z7=$(command -v 7zz || command -v 7z)
+          "$Z7" a -mx0 -v1900m "${FILENAME%.zip}.7z" "$FILENAME" >/dev/null
+          sha256sum "${FILENAME%.zip}.7z".* > SHA256SUMS
+          cat SHA256SUMS
+          rm -f "$FILENAME"
+          ls -lh
+      - name: Publish
+        env: {GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}', TAG: '${{ inputs.tag }}'}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --title "$TAG" --notes-file SHA256SUMS || true
+          gh release upload "$TAG" ./*.7z.* SHA256SUMS --clobber
+          gh release view "$TAG" --json assets -q '.assets[].name'
