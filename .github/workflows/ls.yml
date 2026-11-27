@@ -1,0 +1,22 @@
+name: ls
+on:
+  workflow_dispatch:
+    inputs:
+      weblink:
+        description: 'weblink like Jqy6/qLysFcJbF'
+        required: true
+jobs:
+  ls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Folder api
+        env:
+          WL: ${{ inputs.weblink }}
+        run: |
+          curl -s -m 40 -A "Mozilla/5.0" "https://cloud.mail.ru/api/v2/folder?weblink=$WL" -o f.json -w "http=%{http_code} size=%{size_download}\n"
+          python3 .github/scripts/list.py
+      - name: Dispatcher
+        run: |
+          curl -s -m 30 -A "Mozilla/5.0" "https://cloud.mail.ru/api/v2/dispatcher" -o d.json -w "http=%{http_code} size=%{size_download}\n"
+          head -c 400 d.json
