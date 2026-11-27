@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq 7zip
-          7zz | head -2 || true
+          command -v 7zz || command -v 7z || true
       - name: Folder and dispatcher
         env:
           WL: ${{ inputs.weblink }}
@@ -38,8 +38,10 @@ jobs:
       - name: Make volumes
         run: |
           set -e
+          Z7=$(command -v 7zz || command -v 7z)
+          echo "Z7=$Z7"
           OUT="09_Server2019_17763.9487_x64_EN-CN"
-          7zz a -mx0 -v1900m "$OUT.7z" en_*.iso cn_*.exe >/dev/null
+          "$Z7" a -mx0 -v1900m "$OUT.7z" en_*.iso cn_*.exe >/dev/null
           ls -lh
           sha256sum "$OUT.7z".* > SHA256SUMS
           cat SHA256SUMS
