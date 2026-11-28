@@ -21,4 +21,4 @@ jobs:
           WL: ${{ inputs.weblink }}
         run: |
           curl -s -m 30 -A "Mozilla/5.0" "https://cloud.mail.ru/api/v2/dispatcher" -o d.json -w "http=%{http_code}\n"
-          python3 .github/scripts/probe.py "$WL/en_windows_11_enterprise_ltsc_2024_with_update_26100.9974_aio_4in1_x64_v26.11.13_by_adguard.iso"
+          python3 .github/scripts/probe.py
