@@ -1,5 +1,6 @@
 import json,os,subprocess,sys,hashlib,urllib.parse
 wl,target=sys.argv[1],sys.argv[2]
+expect=sys.argv[3].strip().lower() if len(sys.argv)>3 else ""
 folder=json.load(open("f.json",encoding="utf-8"))["body"]
 base=json.load(open("d.json",encoding="utf-8"))["body"]["weblink_get"][0]["url"].rstrip("/")
 f=next((x for x in folder["list"] if x["name"]==target),None)
@@ -14,6 +15,9 @@ sz=os.path.getsize(target)
 if sz!=f["size"]:
     print("SIZE_MISMATCH",sz,f["size"]); sys.exit(1)
 h1=hashlib.sha1(open(target,"rb").read()).hexdigest().upper()
-h256=hashlib.sha256(open(target,"rb").read()).hexdigest().upper()
-print("CHECK size_ok",sz==f["size"],"sha1",h1,"sha256",h256,flush=True)
+h256=hashlib.sha256(open(target,"rb").read()).hexdigest()
+print("CHECK size_ok True sha1",h1,"sha256",h256,flush=True)
+if expect:
+    print("EXPECT_SHA256",expect,"match",h256==expect)
+    if h256!=expect: sys.exit(1)
 print("ALL_OK")
