@@ -14,3 +14,45 @@ permissions:
   contents: write
 jobs:
   relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - name: Install 7z
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq 7zip
+          command -v 7zz || command -v 7z || true
+      - name: Folder and dispatcher
+        env:
+          WL: ${{ inputs.weblink }}
+        run: |
+          curl -s -m 40 -A "Mozilla/5.0" "https://cloud.mail.ru/api/v2/folder?weblink=$WL" -o f.json -w "folder_http=%{http_code}\n"
+          curl -s -m 30 -A "Mozilla/5.0" "https://cloud.mail.ru/api/v2/dispatcher" -o d.json -w "disp_http=%{http_code}\n"
+      - name: Download and verify
+        env:
+          WL: ${{ inputs.weblink }}
+        run: python3 .github/scripts/pull.py "$WL"
+      - name: Make volumes
+        run: |
+          set -e
+          Z7=$(command -v 7zz || command -v 7z)
+          echo "Z7=$Z7"
+          OUT="09_Server2019_17763.9487_x64_EN-CN"
+          "$Z7" a -mx0 -v1900m "$OUT.7z" en_*.iso cn_*.exe >/dev/null
+          ls -lh
+          sha256sum "$OUT.7z".* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -e
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file SHA256SUMS || true
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" ./*.7z.* SHA256SUMS --clobber
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'
