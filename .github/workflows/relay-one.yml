@@ -14,6 +14,10 @@ on:
       tag:
         description: 'release tag'
         required: true
+      sha256:
+        description: 'expected sha256 (optional)'
+        required: false
+        default: ''
 permissions:
   contents: write
 jobs:
@@ -41,7 +45,8 @@ jobs:
         env:
           WL: ${{ inputs.weblink }}
           FILE: ${{ inputs.file }}
-        run: python3 .github/scripts/pull_one.py "$WL" "$FILE"
+          SHA256: ${{ inputs.sha256 }}
+        run: python3 .github/scripts/pull_one.py "$WL" "$FILE" "$SHA256"
       - name: Make volumes
         env:
           OUT: ${{ inputs.out }}
