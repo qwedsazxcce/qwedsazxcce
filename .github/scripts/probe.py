@@ -12,5 +12,5 @@ else:
 print("BASE",base)
 url=base+"/"+urllib.parse.quote(wl,safe="/")
 print("URL",url)
-r=subprocess.run(["curl","-s","-m","20","-A","Mozilla/5.0","-r","0-1","-D","-","-o","/dev/null",url],capture_output=True,text=True).stdout
-print("\n".join([x for x in r.splitlines() if x.lower().startswith(("http/","content-range","content-length"))])[:400])
+r=subprocess.run(["curl","-sL","-m","20","-A","Mozilla/5.0","-r","0-1","-D","-","-o","/dev/null",url],capture_output=True,text=True).stdout
+print("\n".join([x for x in r.splitlines() if x.lower().startswith(("http/","content-range","content-length"))])[:500])
