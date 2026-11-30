@@ -104,7 +104,7 @@ jobs:
             Dismount-DiskImage -ImagePath $cn | Out-Null
           }
 
-      - name: Check copy behavior
+      - name: List CN ISO contents and copy small metadata
         shell: pwsh
         run: |
           $cn = (Get-ChildItem C:\work\build -Filter 'cn_*.iso' | Select-Object -First 1).FullName
@@ -112,27 +112,74 @@ jobs:
           try {
             $vol = $img | Get-Volume
             $root = "$($vol.DriveLetter):\"
-            $dst = 'C:\work\srccopy'
-            New-Item -ItemType Directory -Force $dst | Out-Null
-            # /COPY:D copies data only, not file attributes (no NTFS compression bit)
-            robocopy $root $dst /E /COPY:D /R:0 /W:0 /NFL /NDL /NJH /NJS | Out-Null
-            Write-Host "robocopy exit=$LASTEXITCODE"
-            foreach ($rel in @('office.zh-cn\OfficeLR.cab','office.zh-cn\OfficeMUI.msi')) {
-              $p = Join-Path $dst $rel
-              if (Test-Path $p) { Get-Item $p | Select-Object FullName,Length,Attributes | Format-List }
+            New-Item -ItemType Directory -Force C:\work\meta | Out-Null
+            Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue |
+              Select-Object FullName,Length,Attributes |
+              Sort-Object FullName |
+              Out-File C:\work\meta\cn-iso-files.txt -Encoding utf8
+            Write-Host '--- office.zh-cn files ---'
+            Get-ChildItem "$root\office.zh-cn" -File -ErrorAction SilentlyContinue |
+              Sort-Object Length -Descending |
+              Select-Object Name,Length,Attributes | Format-Table -AutoSize
+            Write-Host '--- office.zh-cn subdirectories ---'
+            Get-ChildItem "$root\office.zh-cn" -Directory -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty Name | Sort-Object
+            foreach ($name in @('setup.xml','officemui.xml','officemuiset.xml','OfficeLR.cab','OfficeMUI.msi')) {
+              $p = Join-Path $root "office.zh-cn\$name"
+              if (Test-Path $p) {
+                Copy-Item $p "C:\work\meta\cn-$name" -Force
+                Write-Host "copied $name $((Get-Item $p).Length)"
+              }
             }
-            Write-Host '--- compressed files in copy ---'
-            Get-ChildItem $dst -Recurse -File -ErrorAction SilentlyContinue |
-              Where-Object { $_.Attributes -band [IO.FileAttributes]::Compressed } |
-              Select-Object -First 20 FullName,Length,Attributes | Format-Table -AutoSize
+            Write-Host '--- all zh-cn top-level folders ---'
+            Get-ChildItem $root -Directory -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty Name | Sort-Object |
+              Out-File C:\work\meta\cn-top-folders.txt -Encoding utf8
+            Get-Content C:\work\meta\cn-top-folders.txt
           } finally {
             Dismount-DiskImage -ImagePath $cn | Out-Null
           }
+
+      - name: Try silent install from CN ISO
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $cn = (Get-ChildItem C:\work\build -Filter 'cn_*.iso' | Select-Object -First 1).FullName
+          New-Item -ItemType Directory -Force C:\work\logs | Out-Null
+          $config = @(
+            '<Configuration Product="ProPlus">',
+            '  <Display Level="none" CompletionNotice="no" SuppressModal="yes" AcceptEula="yes" />',
+            '  <Logging Type="standard" Path="C:\work\logs" Template="OfficeCN(*).txt" />',
+            '  <Setting Id="SETUP_REBOOT" Value="Never" />',
+            '</Configuration>'
+          )
+          Set-Content C:\work\silent.xml $config -Encoding UTF8
+          $img = Mount-DiskImage -ImagePath $cn -PassThru
+          try {
+            $vol = $img | Get-Volume
+            $root = "$($vol.DriveLetter):\"
+            $p = Start-Process -FilePath "$root\setup.exe" -ArgumentList "/config `"C:\work\silent.xml`"" -Wait -PassThru -NoNewWindow
+            Write-Host "SETUP EXIT=$($p.ExitCode)"
+          } finally {
+            Dismount-DiskImage -ImagePath $cn | Out-Null
+          }
+          Write-Host '--- log files ---'
+          Get-ChildItem C:\work\logs,C:\Windows\Temp -Filter 'SetupExe*.log' -ErrorAction SilentlyContinue |
+            Select-Object FullName,Length | Format-Table -AutoSize
+          Write-Host '--- MSOCache ---'
+          Get-ChildItem 'C:\MSOCache\All Users' -Directory -ErrorAction SilentlyContinue |
+            Select-Object FullName | Format-Table -AutoSize
+          Write-Host '--- cached OfficeLR ---'
+          Get-ChildItem 'C:\MSOCache' -Recurse -Filter 'OfficeLR.cab' -ErrorAction SilentlyContinue |
+            Select-Object FullName,Length,Attributes | Format-Table -AutoSize
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: office2016-cn-diagnose-logs
-          path: C:\work\**\*.txt
+          path: |
+            C:\work\logs\*
+            C:\work\meta\*
+            C:\work\silent.xml
           if-no-files-found: ignore
