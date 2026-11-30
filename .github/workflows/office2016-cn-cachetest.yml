@@ -1,0 +1,112 @@
+name: office2016-cn-cachetest
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cachetest:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Download EN split ISO and CN patch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force C:\work\en, C:\work\cn | Out-Null
+          gh release download office2016-5574.1006-x64-en -R qwedsazxcce/qwedsazxcce -p 'Office2016_5574.1006_x64_EN.7z.*' -D C:\work\en
+          gh release download office2016-5574.1006-x64-cn-patch -R qwedsazxcce/qwedsazxcce -p 'cn_office_2016_with_updates_5574.1006_x64_v26.11.10_by_adguard.exe' -D C:\work\cn
+      - name: Extract EN ISO
+        shell: pwsh
+        run: |
+          $seven = 'C:\Program Files\7-Zip\7z.exe'
+          & $seven x 'C:\work\en\Office2016_5574.1006_x64_EN.7z.001' '-oC:\work\build' -y
+          Remove-Item C:\work\en\*.7z.* -Force
+          Get-ChildItem C:\work\build -Filter 'en_*.iso' | Select-Object FullName,Length
+      - name: Extract patch and apply SVF
+        shell: pwsh
+        run: |
+          $seven = 'C:\Program Files\7-Zip\7z.exe'
+          & $seven x 'C:\work\cn\cn_office_2016_with_updates_5574.1006_x64_v26.11.10_by_adguard.exe' '-oC:\work\cnpatch' -y
+          Copy-Item C:\work\cnpatch\smv.exe C:\work\build\smv.exe -Force
+          Copy-Item C:\work\cnpatch\cn_office_2016_with_updates_5574.1006_x64_v26.11.10_by_adguard.svf C:\work\build\ -Force
+          Push-Location C:\work\build
+          try { & .\smv.exe x .\cn_office_2016_with_updates_5574.1006_x64_v26.11.10_by_adguard.svf -br . -v 1 -o } finally { Pop-Location }
+          Get-ChildItem C:\work\build -Filter 'cn_*.iso' | Select-Object FullName,Length
+      - name: CacheOnly with compressed MSOCache
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force C:\work\logs | Out-Null
+          $config = @(
+            '<Configuration Product="ProPlus">',
+            '  <Display Level="none" CompletionNotice="no" SuppressModal="yes" AcceptEula="yes" />',
+            '  <LIS CACHEACTION="CacheOnly" />',
+            '  <Logging Type="standard" Path="C:\work\logs" Template="OfficeCompressed(*).txt" />',
+            '</Configuration>'
+          )
+          Set-Content C:\work\cache-compressed.xml $config -Encoding UTF8
+          if (Test-Path C:\MSOCache) { Remove-Item C:\MSOCache -Recurse -Force }
+          New-Item -ItemType Directory -Force 'C:\MSOCache\All Users' | Out-Null
+          compact /c /s:C:\MSOCache | Out-Host
+          attrib C:\MSOCache | Out-Host
+          $cn = (Get-ChildItem C:\work\build -Filter 'cn_*.iso' | Select-Object -First 1).FullName
+          $img = Mount-DiskImage -ImagePath $cn -PassThru
+          try {
+            $vol = $img | Get-Volume
+            $root = "$($vol.DriveLetter):\"
+            $p = Start-Process -FilePath "$root\setup.exe" -ArgumentList "/config `"C:\work\cache-compressed.xml`"" -Wait -PassThru -NoNewWindow
+            Write-Host "COMPRESSED CACHE SETUP EXIT=$($p.ExitCode)"
+          } finally { Dismount-DiskImage -ImagePath $cn | Out-Null }
+          Write-Host '--- cache files ---'
+          Get-ChildItem C:\MSOCache -Recurse -File -ErrorAction SilentlyContinue |
+            Select-Object FullName,Length,Attributes | Format-Table -AutoSize
+          Write-Host '--- errors ---'
+          Get-ChildItem C:\work\logs -File | ForEach-Object {
+            Write-Host "### $($_.FullName)"
+            Select-String -Path $_.FullName -Pattern '0x8007|Failed to cache|Error:' | Select-Object -Last 20 | ForEach-Object { $_.Line }
+          }
+      - name: CacheOnly with uncompressed MSOCache
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (Test-Path C:\MSOCache) { Remove-Item C:\MSOCache -Recurse -Force }
+          New-Item -ItemType Directory -Force 'C:\MSOCache\All Users' | Out-Null
+          compact /u /s:C:\MSOCache | Out-Host
+          attrib C:\MSOCache | Out-Host
+          $config = @(
+            '<Configuration Product="ProPlus">',
+            '  <Display Level="none" CompletionNotice="no" SuppressModal="yes" AcceptEula="yes" />',
+            '  <LIS CACHEACTION="CacheOnly" />',
+            '  <Logging Type="standard" Path="C:\work\logs" Template="OfficeUncompressed(*).txt" />',
+            '</Configuration>'
+          )
+          Set-Content C:\work\cache-uncompressed.xml $config -Encoding UTF8
+          $cn = (Get-ChildItem C:\work\build -Filter 'cn_*.iso' | Select-Object -First 1).FullName
+          $img = Mount-DiskImage -ImagePath $cn -PassThru
+          try {
+            $vol = $img | Get-Volume
+            $root = "$($vol.DriveLetter):\"
+            $p = Start-Process -FilePath "$root\setup.exe" -ArgumentList "/config `"C:\work\cache-uncompressed.xml`"" -Wait -PassThru -NoNewWindow
+            Write-Host "UNCOMPRESSED CACHE SETUP EXIT=$($p.ExitCode)"
+          } finally { Dismount-DiskImage -ImagePath $cn | Out-Null }
+          Write-Host '--- cache files ---'
+          Get-ChildItem C:\MSOCache -Recurse -File -ErrorAction SilentlyContinue |
+            Select-Object FullName,Length,Attributes | Format-Table -AutoSize
+          Write-Host '--- errors ---'
+          Get-ChildItem C:\work\logs -File | ForEach-Object {
+            Write-Host "### $($_.FullName)"
+            Select-String -Path $_.FullName -Pattern '0x8007|Failed to cache|Error:' | Select-Object -Last 20 | ForEach-Object { $_.Line }
+          }
+      - name: Upload cachetest logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: office2016-cn-cachetest-logs
+          path: |
+            C:\work\logs\*
+            C:\work\cache-*.xml
+          if-no-files-found: ignore
