@@ -1,0 +1,138 @@
+name: office2016-cn-diagnose
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Show disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive C | Format-List Name,Used,Free
+          Get-Volume C | Format-List DriveLetter,Size,SizeRemaining
+
+      - name: Download EN split ISO and CN patch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force C:\work\en, C:\work\cn | Out-Null
+          gh release download office2016-5574.1006-x64-en -R qwedsazxcce/qwedsazxcce -p 'Office2016_5574.1006_x64_EN.7z.*' -D C:\work\en
+          gh release download office2016-5574.1006-x64-cn-patch -R qwedsazxcce/qwedsazxcce -p 'cn_office_2016_with_updates_5574.1006_x64_v26.11.10_by_adguard.exe' -D C:\work\cn
+          Get-ChildItem C:\work\en,C:\work\cn | Select-Object FullName,Length
+
+      - name: Extract EN ISO
+        shell: pwsh
+        run: |
+          $seven = 'C:\Program Files\7-Zip\7z.exe'
+          if (!(Test-Path $seven)) { $seven = '7z' }
+          & $seven x 'C:\work\en\Office2016_5574.1006_x64_EN.7z.001' '-oC:\work\build' -y
+          if ($LASTEXITCODE -ne 0) { throw "7z extract EN failed: $LASTEXITCODE" }
+          $iso = Get-ChildItem C:\work\build -Filter 'en_*.iso' | Select-Object -First 1
+          if (!$iso) { throw 'EN ISO not found' }
+          $hash = (Get-FileHash $iso.FullName -Algorithm SHA256).Hash.ToLower()
+          Write-Host "EN SHA256=$hash"
+          if ($hash -ne '9779d4b89da17f1cfb999a8330458776a54759d115cad1e8f0fa7f88a7828a3c') { throw 'EN SHA256 mismatch' }
+          Remove-Item C:\work\en\*.7z.* -Force
+
+      - name: Extract CN patch and apply SVF
+        shell: pwsh
+        run: |
+          $seven = 'C:\Program Files\7-Zip\7z.exe'
+          if (!(Test-Path $seven)) { $seven = '7z' }
+          & $seven x 'C:\work\cn\cn_office_2016_with_updates_5574.1006_x64_v26.11.10_by_adguard.exe' '-oC:\work\cnpatch' -y
+          if ($LASTEXITCODE -ne 0) { throw "7z extract CN patch failed: $LASTEXITCODE" }
+          Copy-Item C:\work\cnpatch\smv.exe C:\work\build\smv.exe -Force
+          Copy-Item C:\work\cnpatch\cn_office_2016_with_updates_5574.1006_x64_v26.11.10_by_adguard.svf C:\work\build\ -Force
+          Push-Location C:\work\build
+          try {
+            & .\smv.exe x .\cn_office_2016_with_updates_5574.1006_x64_v26.11.10_by_adguard.svf -br . -v 1 -o
+            Write-Host "smv exit=$LASTEXITCODE"
+          } finally { Pop-Location }
+          $cn = Get-ChildItem C:\work\build -Filter 'cn_*.iso' | Select-Object -First 1
+          if (!$cn) { throw 'CN ISO not generated' }
+          Write-Host "CN size=$($cn.Length)"
+          $hash = (Get-FileHash $cn.FullName -Algorithm SHA256).Hash.ToLower()
+          Write-Host "CN SHA256=$hash"
+          if ($hash -ne '49cf72a239330243710ab6d516b5fa39902299218f100c718090402c26cd42bc') { throw 'CN SHA256 mismatch' }
+
+      - name: Inspect file attributes inside CN ISO
+        shell: pwsh
+        run: |
+          $cn = (Get-ChildItem C:\work\build -Filter 'cn_*.iso' | Select-Object -First 1).FullName
+          $img = Mount-DiskImage -ImagePath $cn -PassThru
+          try {
+            $vol = $img | Get-Volume
+            $root = "$($vol.DriveLetter):\"
+            Write-Host "Mounted CN ISO at $root"
+            Get-ChildItem $root -Directory | Select-Object -ExpandProperty Name | Sort-Object
+            $targets = @(
+              'office.zh-cn\OfficeLR.cab',
+              'office.zh-cn\OfficeMUI.msi',
+              'access.zh-cn\OfficeLR.cab',
+              'excel.zh-cn\OfficeLR.cab',
+              'word.zh-cn\OfficeLR.cab',
+              'office.en-us\OfficeLR.cab'
+            )
+            foreach ($rel in $targets) {
+              $p = Join-Path $root $rel
+              if (Test-Path $p) {
+                $i = Get-Item $p
+                [pscustomobject]@{ File=$rel; Length=$i.Length; Attributes=$i.Attributes.ToString() }
+              } else {
+                [pscustomobject]@{ File=$rel; Length=$null; Attributes='MISSING' }
+              }
+            }
+            Write-Host '--- all files with Compressed attribute (grouped by top folder) ---'
+            Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Attributes -band [IO.FileAttributes]::Compressed } |
+              Group-Object { ($_.FullName.Substring($root.Length) -split '\\')[0] } |
+              Select-Object Name,Count | Format-Table -AutoSize
+            Write-Host '--- all files with Compressed attribute (sample) ---'
+            Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Attributes -band [IO.FileAttributes]::Compressed } |
+              Select-Object -First 40 FullName,Length,Attributes | Format-Table -AutoSize
+            Write-Host '--- ISO file itself ---'
+            Get-Item $cn | Select-Object FullName,Length,Attributes | Format-List
+          } finally {
+            Dismount-DiskImage -ImagePath $cn | Out-Null
+          }
+
+      - name: Check copy behavior
+        shell: pwsh
+        run: |
+          $cn = (Get-ChildItem C:\work\build -Filter 'cn_*.iso' | Select-Object -First 1).FullName
+          $img = Mount-DiskImage -ImagePath $cn -PassThru
+          try {
+            $vol = $img | Get-Volume
+            $root = "$($vol.DriveLetter):\"
+            $dst = 'C:\work\srccopy'
+            New-Item -ItemType Directory -Force $dst | Out-Null
+            # /COPY:D copies data only, not file attributes (no NTFS compression bit)
+            robocopy $root $dst /E /COPY:D /R:0 /W:0 /NFL /NDL /NJH /NJS | Out-Null
+            Write-Host "robocopy exit=$LASTEXITCODE"
+            foreach ($rel in @('office.zh-cn\OfficeLR.cab','office.zh-cn\OfficeMUI.msi')) {
+              $p = Join-Path $dst $rel
+              if (Test-Path $p) { Get-Item $p | Select-Object FullName,Length,Attributes | Format-List }
+            }
+            Write-Host '--- compressed files in copy ---'
+            Get-ChildItem $dst -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Attributes -band [IO.FileAttributes]::Compressed } |
+              Select-Object -First 20 FullName,Length,Attributes | Format-Table -AutoSize
+          } finally {
+            Dismount-DiskImage -ImagePath $cn | Out-Null
+          }
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: office2016-cn-diagnose-logs
+          path: C:\work\**\*.txt
+          if-no-files-found: ignore
