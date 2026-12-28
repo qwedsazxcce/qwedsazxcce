@@ -14,14 +14,6 @@ jobs:
       - name: Checkout tools
         uses: actions/checkout@v4
 
-      - name: Probe desktop session
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          Write-Host "SESSION_ID=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId)"
-          & qwinsta 2>&1 | ForEach-Object { Write-Host "QWINSTA $_" }
-          exit 0
-
       - name: Download and install PrimoCache Server 4.4.1
         shell: pwsh
         run: |
@@ -36,7 +28,7 @@ jobs:
           $log = Join-Path $dir 'install.log'
           $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -PassThru
           Start-Sleep -Seconds 25
-          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "KILL FancyCcV pid=$($_.Id)"; try { $_.Kill() } catch {} }
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "KILL FancyCcV pid=$($_.Id) title=[$($_.MainWindowTitle)]"; try { $_.Kill() } catch {} }
           Start-Sleep -Seconds 2
           if (-not $p.HasExited) { try { $p.Kill() } catch {} }
           Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
@@ -51,36 +43,20 @@ jobs:
           $out = & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --install 2>&1
           $code = $LASTEXITCODE
           $text = ($out | Out-String)
-          $out | Select-Object -Last 25 | ForEach-Object { Write-Host $_ }
+          $out | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
           Write-Host "PIPE_INSTALL_EXIT=$code"
           if ($code -ne 0) { throw "registrant exit $code" }
           if ($text -notmatch 'INSTALL_SUCCESS') { throw 'no INSTALL_SUCCESS in registrant output' }
           exit 0
 
-      - name: Official CLI ver (sanity)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $psi = New-Object System.Diagnostics.ProcessStartInfo
-          $psi.FileName = 'C:\Program Files\PrimoCache\rxpcc.exe'
-          $psi.Arguments = 'ver'
-          $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-          $p = [System.Diagnostics.Process]::Start($psi)
-          try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
-          $so = $p.StandardOutput.ReadToEnd()
-          $p.WaitForExit(20000) | Out-Null
-          Write-Host ("RXPCC_OUT`n" + $so)
-          exit 0
-
-      - name: Launch official GUI and dump About/License dialogs
+      - name: Launch official GUI (FancyCcV.exe) and dump windows / About dialogs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
           $outDir = Join-Path $env:RUNNER_TEMP 'gui_cache'
           $dump = Join-Path $outDir 'gui_dump.txt'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_about_check.ps1 -ExePath 'C:\Program Files\PrimoCache\rxpcc.exe' -ProcName rxpcc -OutDir $outDir 2>&1 | Tee-Object -FilePath $dump
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_about_check.ps1 -ExePath 'C:\Program Files\PrimoCache\FancyCcV.exe' -ProcName FancyCcV -OutDir $outDir 2>&1 | Tee-Object -FilePath $dump
           Write-Host "GUI_SCRIPT_EXIT=$LASTEXITCODE"
           Get-ChildItem $outDir | ForEach-Object { Write-Host ("ARTIFACT {0} {1}" -f $_.Name, $_.Length) }
           exit 0
@@ -122,41 +98,20 @@ jobs:
           $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
           $code = $LASTEXITCODE
           $text = ($out | Out-String)
-          $out | Select-Object -Last 25 | ForEach-Object { Write-Host $_ }
+          $out | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
           Write-Host "PIPE_INSTALL_EXIT=$code"
           if ($code -ne 0) { throw "registrant exit $code" }
           if ($text -notmatch 'INSTALL_SUCCESS') { throw 'no INSTALL_SUCCESS in registrant output' }
           exit 0
 
-      - name: Official CLI ver (sanity)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($null -eq $rx) { Write-Host 'RXPRD_NOT_FOUND'; exit 0 }
-          Write-Host "RXPRD_PATH=$($rx.FullName)"
-          $psi = New-Object System.Diagnostics.ProcessStartInfo
-          $psi.FileName = $rx.FullName; $psi.Arguments = 'ver'
-          $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-          $p = [System.Diagnostics.Process]::Start($psi)
-          try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
-          $so = $p.StandardOutput.ReadToEnd()
-          $p.WaitForExit(20000) | Out-Null
-          Write-Host ("RXPRD_OUT`n" + $so)
-          exit 0
-
-      - name: Launch official GUI and dump About/License dialogs
+      - name: Launch official GUI (FancyRd.exe) and dump windows / About dialogs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
           $outDir = Join-Path $env:RUNNER_TEMP 'gui_rd'
           $dump = Join-Path $outDir 'gui_dump.txt'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($null -eq $rx) { throw 'rxprd.exe not found' }
-          Write-Host "RXPRD_PATH=$($rx.FullName)"
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_about_check.ps1 -ExePath $rx.FullName -ProcName rxprd -OutDir $outDir 2>&1 | Tee-Object -FilePath $dump
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_about_check.ps1 -ExePath 'C:\Program Files\Primo Ramdisk\FancyRd.exe' -ProcName FancyRd -OutDir $outDir 2>&1 | Tee-Object -FilePath $dump
           Write-Host "GUI_SCRIPT_EXIT=$LASTEXITCODE"
           Get-ChildItem $outDir | ForEach-Object { Write-Host ("ARTIFACT {0} {1}" -f $_.Name, $_.Length) }
           exit 0
