@@ -1,0 +1,297 @@
+name: primo-ramdisk-6.6-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'License mode (permanent = 0x84 S/X, term = 0x04 T)'
+        required: false
+        default: 'permanent'
+        type: choice
+        options:
+          - permanent
+          - term
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download Primo Ramdisk 6.6.0 Server MUI installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $want = 'dffb6ffec6dcf7d7be5f9aaa92b5a78a11f5dc1ff706cf84cd0579ab3251b725'
+          $ok = $false
+          $u = 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          Write-Host "GET $u"
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 --retry-delay 3 -A 'Mozilla/5.0' -o $exe $u
+          $rc = $LASTEXITCODE
+          Write-Host "curl exit=$rc"
+          if ($rc -eq 0 -and (Test-Path $exe)) {
+            $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+            Write-Host "size=$((Get-Item $exe).Length) sha256=$h"
+            if ($h -eq $want) { $ok = $true }
+          }
+          if (-not $ok) {
+            Write-Host 'direct download failed, trying jsDelivr mirror zip'
+            $zip = Join-Path $dir 'Primo.Ramdisk.Srv.Mui.Setup.zip'
+            & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 --retry-delay 3 -o $zip 'https://cdn.jsdelivr.net/gh/romexsoftware/primo-ramdisk-packages@6.6.0/Primo.Ramdisk.Srv.Mui.Setup.zip'
+            $rc2 = $LASTEXITCODE
+            Write-Host "jsdelivr curl exit=$rc2"
+            if ($rc2 -eq 0 -and (Test-Path $zip)) {
+              Expand-Archive -Path $zip -DestinationPath $dir -Force
+              $cand = Get-ChildItem $dir -Filter 'Primo*Srv*Mui*Setup*.exe' | Select-Object -First 1
+              if ($cand) {
+                $h2 = (Get-FileHash -Algorithm SHA256 $cand.FullName).Hash.ToLower()
+                Write-Host "mirror file=$($cand.Name) size=$($cand.Length) sha256=$h2"
+                if ($h2 -eq $want) {
+                  Copy-Item $cand.FullName $exe -Force
+                  $ok = $true
+                }
+              }
+            }
+          }
+          if (-not $ok) { throw 'could not obtain Primo Ramdisk installer with the expected SHA256' }
+          "INSTALLER_OK $((Get-Item $exe).Length) $((Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower())" | Write-Host
+
+      - name: Silent install Primo Ramdisk
+        id: install
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exe = Join-Path $env:RUNNER_TEMP 'prd\PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $log = Join-Path $env:RUNNER_TEMP 'prd\install.log'
+          Write-Host "installing $exe"
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"
+          if (Test-Path $log) {
+            Write-Host '----- install.log (tail 60) -----'
+            Get-Content $log -Tail 60 | ForEach-Object { Write-Host $_ }
+          }
+          Start-Sleep -Seconds 5
+          foreach ($r in @('C:\Program Files\Romex Software','C:\Program Files (x86)\Romex Software','C:\Program Files\Primo Ramdisk','C:\Program Files (x86)\Primo Ramdisk')) {
+            if (Test-Path $r) {
+              Write-Host "INSTALLED_DIR $r"
+              Get-ChildItem $r -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ("  {0}  {1}" -f $_.FullName, $_.Length) }
+            }
+          }
+          exit 0
+
+      - name: Diagnose install state
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host '=== sc qc FancyRd ==='
+          & sc.exe qc FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host '=== sc query FancyRd ==='
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host '=== reg query FancyRd tree ==='
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyRd' /s 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host '=== driver files ==='
+          Get-ChildItem 'C:\Windows\System32\drivers\fancyrd*' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ("{0} {1} {2}" -f $_.FullName, $_.Length, $_.LastWriteTime) }
+          if (Test-Path 'C:\Windows\System32\drivers\fancyrd.sys') {
+            $h = (Get-FileHash -Algorithm SHA256 'C:\Windows\System32\drivers\fancyrd.sys').Hash.ToLower()
+            Write-Host "fancyrd.sys sha256=$h"
+          }
+          Write-Host '=== pnputil /enum-drivers (romex/fancy matches) ==='
+          $out = (& pnputil.exe /enum-drivers 2>&1 | Out-String)
+          ($out -split "`r?`n" | Select-String -Pattern 'fancyrd|romex|Primo' -Context 2,2 | Out-String) | Write-Host
+          Write-Host '=== PnP devices ==='
+          Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' } | Format-List InstanceId,Status,Class,FriendlyName,Problem,ProblemDescription | Out-String | Write-Host
+          Write-Host '=== installed files (exe/sys/inf) ==='
+          Get-ChildItem 'C:\Program Files\Romex Software','C:\Program Files (x86)\Romex Software' -Recurse -ErrorAction SilentlyContinue -Include '*.exe','*.sys','*.inf' | ForEach-Object { Write-Host ("{0}  {1}" -f $_.FullName, $_.Length) }
+          Write-Host '=== Romex SOFTWARE registry ==='
+          foreach ($rk in @('HKLM:\SOFTWARE\Romex Software','HKLM:\SOFTWARE\WOW6432Node\Romex Software')) {
+            if (Test-Path $rk) {
+              Get-ChildItem $rk -ErrorAction SilentlyContinue | ForEach-Object {
+                Write-Host "KEY $($_.Name)"
+                Get-ItemProperty $_.PSPath | Format-List | Out-String | Write-Host
+              }
+            }
+          }
+          exit 0
+
+      - name: Generate license data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'lic'
+          $mode = "${{ inputs.mode || 'permanent' }}"
+          Write-Host "license mode=$mode"
+          & python tools\primo_ramdisk_license_test.py --mode $mode --outdir $dir
+          if ($LASTEXITCODE -ne 0) { throw "license generator failed exit=$LASTEXITCODE" }
+          Get-ChildItem $dir | ForEach-Object { Write-Host ("LICFILE {0} {1}" -f $_.Name, $_.Length) }
+          $j = Get-Content (Join-Path $dir 'lic.json') -Raw | ConvertFrom-Json
+          Write-Host ("LICENSE_GEN mode={0} flag={1} scode={2} remaining_days={3} expected_status={4} iterations={5}" -f $j.mode,$j.flag,$j.scode_hex,$j.remaining_days,$j.expected_status,$j.iterations)
+
+      - name: Write license to FancyRd Parameters and start driver
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $lic = Join-Path $env:RUNNER_TEMP 'lic'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+          $scode = [IO.File]::ReadAllBytes((Join-Path $lic 'scode.bin'))
+          $data3 = [IO.File]::ReadAllBytes((Join-Path $lic 'data3.bin'))
+          New-ItemProperty -Path $key -Name 'Scode' -PropertyType Binary -Value $scode -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'Data3' -PropertyType Binary -Value $data3 -Force | Out-Null
+          Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+          Write-Host "WROTE Scode=$($scode.Length)B Data3=$($data3.Length)B and removed Info"
+
+          function Show-Params([string]$tag) {
+            Write-Host "----- Parameters after $tag -----"
+            $k = Get-Item $key -ErrorAction SilentlyContinue
+            if (-not $k) { Write-Host 'no Parameters key'; return }
+            foreach ($n in @('Info','DataA','Data2','DataC','Scode','Data3','Edition')) {
+              $v = $k.GetValue($n, $null, 'DoNotExpandEnvironmentNames')
+              if ($null -eq $v) { Write-Host ("{0} = <absent>" -f $n) }
+              elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n, $v.Length, ([BitConverter]::ToString($v).Replace('-','').ToLower())) }
+              else { Write-Host ("{0} = {1} (0x{2:X8})" -f $n, $v, $v) }
+            }
+          }
+          function Try-Start([string]$tag) {
+            Write-Host "=== sc start FancyRd [$tag] ==="
+            & sc.exe start FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+            $code = $LASTEXITCODE
+            Write-Host "SC_START_EXIT=$code tag=$tag"
+            Start-Sleep -Seconds 3
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+            Show-Params $tag
+          }
+
+          Show-Params 'before-start'
+          & sc.exe stop FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 2
+          Try-Start 'attempt1'
+
+          $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+          Write-Host "PNP_DEVICE_COUNT=$($devs.Count)"
+          foreach ($d in $devs) { Write-Host "PNP_DEV $($d.InstanceId) status=$($d.Status) problem=$($d.Problem) name=$($d.FriendlyName)" }
+
+          foreach ($d in $devs) {
+            Write-Host "=== pnputil /restart-device $($d.InstanceId) ==="
+            & pnputil.exe /restart-device "$($d.InstanceId)" 2>&1 | ForEach-Object { Write-Host $_ }
+            Write-Host "PNPUTIL_RESTART_EXIT=$LASTEXITCODE"
+            Start-Sleep -Seconds 3
+          }
+          if ($devs.Count -gt 0) {
+            foreach ($d in $devs) {
+              Write-Host "=== Disable/Enable PnP device $($d.InstanceId) ==="
+              Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 2
+              Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 3
+            }
+            Show-Params 'after-pnp-restart'
+            Try-Start 'attempt2'
+          } else {
+            $inf = Get-ChildItem 'C:\Program Files','C:\Program Files (x86)','C:\Windows\System32\DriverStore\FileRepository' -Recurse -Filter 'fancyrd.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($inf) {
+              Write-Host "=== pnputil /add-driver $($inf.FullName) /install ==="
+              & pnputil.exe /add-driver "$($inf.FullName)" /install 2>&1 | ForEach-Object { Write-Host $_ }
+              Write-Host "PNPUTIL_ADD_EXIT=$LASTEXITCODE"
+              & pnputil.exe /scan-devices 2>&1 | ForEach-Object { Write-Host $_ }
+              Start-Sleep -Seconds 3
+              $devs2 = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+              Write-Host "PNP_DEVICE_COUNT_AFTER_INF=$($devs2.Count)"
+              foreach ($d in $devs2) { Write-Host "PNP_DEV2 $($d.InstanceId) status=$($d.Status) name=$($d.FriendlyName)" }
+            } else {
+              Write-Host 'fancyrd.inf not found under Program Files / DriverStore'
+            }
+            Try-Start 'attempt3'
+          }
+
+          Write-Host '=== recent System events mentioning FancyRd ==='
+          Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-15)} -MaxEvents 300 -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'Service Control Manager|Kernel-PnP|Kernel-General' -and $_.Message -match 'FancyRd|fancyrd|Fancy' } | Select-Object -First 20 | ForEach-Object {
+            Write-Host ("EVENT {0} {1} id={2} {3}" -f $_.TimeCreated, $_.ProviderName, $_.Id, ($_.Message -replace "`r?`n", ' '))
+          }
+          Show-Params 'final'
+          exit 0
+
+      - name: Run rxprd ver and ls
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $rx = Get-ChildItem 'C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $rx) { Write-Host 'RXPRD_NOT_FOUND'; exit 0 }
+          Write-Host "RXPRD=$($rx.FullName)"
+          foreach ($a in @('ver','ls')) {
+            Write-Host "=== rxprd $a ==="
+            & $rx.FullName $a 2>&1 | ForEach-Object { Write-Host $_ }
+            Write-Host "RXPRD_${a}_EXIT=$LASTEXITCODE"
+          }
+          exit 0
+
+      - name: Point all Romex domains to 127.0.0.1 in hosts and verify
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+          $domains = @(
+            'romexsoftware.com','www.romexsoftware.com','cn.romexsoftware.com','actv.romexsoftware.com',
+            'support.romexsoftware.com','forum.romexsoftware.com','download.romexsoftware.com','update.romexsoftware.com',
+            'romexsoftware.com.cn','www.romexsoftware.com.cn','romextech.com','www.romextech.com','romexsoftware.cn','www.romexsoftware.cn'
+          )
+          $existing = @(Get-Content -Path $hosts -ErrorAction SilentlyContinue)
+          $toAdd = @()
+          foreach ($d in $domains) {
+            $hit = $existing | Where-Object { $_ -match ("(^|\s)" + [regex]::Escape($d) + "(\s|$)") }
+            if (-not $hit) { $toAdd += ("127.0.0.1 " + $d) }
+          }
+          if ($toAdd.Count -gt 0) {
+            $lines = @('', '# Romex Software domains -> 127.0.0.1 (added by primo-ramdisk-6.6-test)') + $toAdd
+            Add-Content -Path $hosts -Value $lines -Encoding ASCII
+            Write-Host "HOSTS_ADDED=$($toAdd.Count)"
+          } else {
+            Write-Host 'HOSTS_ALREADY_PRESENT'
+          }
+          & ipconfig.exe /flushdns | Out-Null
+          Write-Host '=== hosts romex lines ==='
+          Get-Content $hosts | Select-String -Pattern 'romex' | ForEach-Object { Write-Host $_ }
+          Write-Host '=== resolution check (uses hosts) ==='
+          foreach ($d in @('www.romexsoftware.com','actv.romexsoftware.com','cn.romexsoftware.com','www.romexsoftware.com.cn')) {
+            try {
+              $ips = [System.Net.Dns]::GetHostAddresses($d) | ForEach-Object { $_.IPAddressToString }
+              Write-Host ("RESOLVE {0} -> {1}" -f $d, ($ips -join ','))
+            } catch {
+              Write-Host ("RESOLVE {0} FAILED: {1}" -f $d, $_.Exception.Message)
+            }
+          }
+          Write-Host '=== connection check (should hit 127.0.0.1 and fail) ==='
+          foreach ($u in @('https://www.romexsoftware.com/','http://www.romexsoftware.com/','https://actv.romexsoftware.com/')) {
+            $r = (& curl.exe -sS -m 6 -o NUL -w '%{http_code} %{remote_ip}' $u 3>&1 2>&1 | Out-String).Trim()
+            $rc = $LASTEXITCODE
+            Write-Host ("CURL {0} -> exit={1} out={2}" -f $u, $rc, $r)
+          }
+          exit 0
+
+      - name: Final summary
+        if: always()
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Write-Host '=== FINAL SUMMARY ==='
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters' 2>&1 | ForEach-Object { Write-Host $_ }
+          Get-Content "$env:SystemRoot\System32\drivers\etc\hosts" | Select-String -Pattern 'romex' | ForEach-Object { Write-Host $_ }
+          exit 0
