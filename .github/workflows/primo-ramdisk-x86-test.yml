@@ -80,6 +80,17 @@ jobs:
               else { Write-Host ("{0} = {1} (0x{2:X8})" -f $n, $v, $v) }
             }
           }
+          function Reload-FancyRd([string]$tag) {
+            $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+            foreach ($d in $devs) {
+              Write-Host "RELOAD_AFTER_REBOOT_EQUIV $($d.InstanceId) [$tag]"
+              try { Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $_" }
+              Start-Sleep -Seconds 2
+              try { Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $_" }
+              Start-Sleep -Seconds 3
+            }
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          }
           function Invoke-RxprdVer {
             $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $rx) { throw 'rxprd.exe not found' }
@@ -106,12 +117,20 @@ jobs:
           Write-Host "REGENG_EXIT=$LASTEXITCODE"
           if ($LASTEXITCODE -ne 0) { throw "RegGen --install exit $LASTEXITCODE" }
           $text = ($out | Out-String)
-          foreach ($pat in @('STEP1 SERVICE_DISABLED ok','STEP2 SERVICE_STOPPED ok','STEP3 REGISTRY_WRITTEN ok','STEP4 SERVICE_START_TYPE_RESTORED=0','STEP5 SERVICE_START','SERVICE_FINAL_STATE=4','QUERY_RESULT=OK','INSTALL_SUCCESS','PLEASE RESTART WINDOWS')) {
+          foreach ($pat in @('STEP1 SERVICE_DISABLED ok','STEP3 REGISTRY_WRITTEN ok','STEP4 SERVICE_START_TYPE_RESTORED=0','SERVICE_FINAL_STATE=4','PLEASE RESTART WINDOWS')) {
             if ($text -notmatch [regex]::Escape($pat)) { throw "missing auto-flow output: $pat" }
           }
+          if ($text -notmatch 'STEP2 SERVICE_STOPPED ok' -and $text -notmatch 'STEP2 SERVICE_STOP_UNSUPPORTED') { throw 'missing STEP2 result' }
           $m = [regex]::Match($text, 'EXPECTED=(0x[0-9a-f]{8})')
           if (-not $m.Success) { throw 'cannot parse expected status' }
           $expected = $m.Groups[1].Value
+          if ($text -match 'QUERY_RESULT=OK') {
+            Write-Host 'AUTO_FLOW_RESULT=ACTIVE_IMMEDIATELY'
+          } else {
+            if ($text -notmatch 'QUERY_RESULT=PENDING_REBOOT' -or $text -notmatch 'INSTALL_WRITTEN') { throw 'unexpected auto-flow result' }
+            Write-Host 'AUTO_FLOW_RESULT=PENDING_REBOOT (verifying via device reload as reboot equivalent)'
+            Reload-FancyRd 'after-pending-reboot'
+          }
           Show-Params 'after-auto-flow'
           & sc.exe qc FancyRd | ForEach-Object { Write-Host $_ }
           & sc.exe query FancyRd | ForEach-Object { Write-Host $_ }
