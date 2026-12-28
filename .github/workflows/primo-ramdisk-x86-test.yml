@@ -64,7 +64,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'verify_ramdisk_license failed' }
           exit 0
 
-      - name: Install license with new x86 EXE, reload FancyRd and verify rxprd
+      - name: Run new EXE full-auto flow and verify rxprd
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -79,24 +79,6 @@ jobs:
               elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n, $v.Length, ([BitConverter]::ToString($v).Replace('-','').ToLower())) }
               else { Write-Host ("{0} = {1} (0x{2:X8})" -f $n, $v, $v) }
             }
-          }
-          function Get-InfoValue {
-            $k = Get-ItemProperty $key
-            $iv = [int64]$k.Info
-            if ($iv -lt 0) { $iv += 4294967296 }
-            return $iv
-          }
-          function Reload-FancyRd([string]$tag) {
-            $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
-            foreach ($d in $devs) {
-              Write-Host "RELOAD $($d.InstanceId) [$tag]"
-              try { Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $_" }
-              Start-Sleep -Seconds 2
-              try { Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $_" }
-              Start-Sleep -Seconds 3
-            }
-            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
-            Show-Params $tag
           }
           function Invoke-RxprdVer {
             $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -117,22 +99,28 @@ jobs:
           }
 
           Show-Params 'before-install'
+          & sc.exe qc FancyRd | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyRd | ForEach-Object { Write-Host $_ }
           $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
           $out | ForEach-Object { Write-Host $_ }
           Write-Host "REGENG_EXIT=$LASTEXITCODE"
           if ($LASTEXITCODE -ne 0) { throw "RegGen --install exit $LASTEXITCODE" }
           $text = ($out | Out-String)
-          $m = [regex]::Match($text, 'Expected Info status=(0x[0-9a-f]{8})')
+          foreach ($pat in @('STEP1 SERVICE_DISABLED ok','STEP2 SERVICE_STOPPED ok','STEP3 REGISTRY_WRITTEN ok','STEP4 SERVICE_START_TYPE_RESTORED=0','STEP5 SERVICE_START','SERVICE_FINAL_STATE=4','QUERY_RESULT=OK','INSTALL_SUCCESS','PLEASE RESTART WINDOWS')) {
+            if ($text -notmatch [regex]::Escape($pat)) { throw "missing auto-flow output: $pat" }
+          }
+          $m = [regex]::Match($text, 'EXPECTED=(0x[0-9a-f]{8})')
           if (-not $m.Success) { throw 'cannot parse expected status' }
           $expected = $m.Groups[1].Value
-          Write-Host "EXPECTED_STATUS=$expected"
-          Show-Params 'after-install'
-          Reload-FancyRd 'after-install-reload'
-          $iv = Get-InfoValue
+          Show-Params 'after-auto-flow'
+          & sc.exe qc FancyRd | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyRd | ForEach-Object { Write-Host $_ }
+          $k = Get-ItemProperty $key
+          $iv = [int64]$k.Info
+          if ($iv -lt 0) { $iv += 4294967296 }
           $hex = '0x{0:x8}' -f $iv
           Write-Host "INFO_STATUS=$hex expected=$expected"
           if ($hex -ne $expected) { throw "Info status mismatch: got $hex want $expected" }
-          $k = Get-ItemProperty $key
           if ($null -ne $k.Data3) { throw 'Data3 was not consumed by driver' }
           $so = Invoke-RxprdVer
           if ($so -notmatch 'subscription is activated' -or $so -notmatch 'Valid until') { throw 'rxprd ver did not report activated subscription' }
