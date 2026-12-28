@@ -42,8 +42,9 @@ __declspec(dllimport) HANDLE __stdcall CreateFileA(const char *name, DWORD acces
                                                   void *sec, DWORD disp, DWORD flags, HANDLE tmpl);
 __declspec(dllimport) int __stdcall CloseHandle(HANDLE h);
 __declspec(dllimport) u8 __stdcall SystemFunction036(void *buf, u32 len);
-__declspec(dllimport) LONG __stdcall RegOpenKeyExA(HKEY key, const char *sub, DWORD opt,
-                                                   DWORD sam, HKEY *out);
+__declspec(dllimport) LONG __stdcall RegCreateKeyExA(HKEY key, const char *sub, DWORD rsv,
+                                                     char *cls, DWORD opt, DWORD sam, void *sec,
+                                                     HKEY *out, DWORD *disp);
 __declspec(dllimport) LONG __stdcall RegSetValueExA(HKEY key, const char *name, DWORD rsv,
                                                     DWORD type, const u8 *data, DWORD len);
 __declspec(dllimport) LONG __stdcall RegDeleteValueA(HKEY key, const char *name);
@@ -401,7 +402,9 @@ static int write_lic_txt(const char *dir) {
 /* ---------- registry install ---------- */
 static LONG install_registry(void) {
     HKEY h = NULL;
-    LONG r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, PARAMS_KEY, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &h);
+    DWORD disp = 0;
+    LONG r = RegCreateKeyExA(HKEY_LOCAL_MACHINE, PARAMS_KEY, 0, NULL, 0,
+                             KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &h, &disp);
     if (r != 0) return r;
     LONG r1 = RegSetValueExA(h, "Data3", 0, REG_BINARY, g_data3, 184);
     LONG r2 = RegSetValueExA(h, "Scode", 0, REG_BINARY, g_scode, 16);
