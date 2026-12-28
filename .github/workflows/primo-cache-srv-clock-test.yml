@@ -1,0 +1,168 @@
+name: primo-cache-srv-4.4.1-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Download and install PrimoCache Server 4.4.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          Write-Host "curl exit=$LASTEXITCODE"
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          Write-Host "size=$((Get-Item $exe).Length) sha256=$h"
+          if ($h -ne 'cf5b1669b882483e549ee886e3d00124812e3c1b5bf5aae2a5d73b2a12c160b4') { throw "unexpected installer hash $h" }
+          $log = Join-Path $dir 'install.log'
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -PassThru
+          Start-Sleep -Seconds 25
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "KILL FancyCcV pid=$($_.Id) title=[$($_.MainWindowTitle)]"; try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { Write-Host 'KILL setup wrapper'; try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 3
+          Write-Host '--- setup log tail ---'
+          if (Test-Path $log) { Get-Content $log -Tail 10 | ForEach-Object { Write-Host "LOG: $_" } }
+          Write-Host '--- service ---'
+          & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
+          Write-Host '--- Romex reg ---'
+          & reg.exe query 'HKLM\SOFTWARE\Romex Software\FancyCcV' | ForEach-Object { Write-Host $_ }
+          exit 0
+
+      - name: Check EXE PE headers and imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'tools\PrimoCache_Srv_4.4.1_RegGen.exe'
+          Get-Item $exe | ForEach-Object { Write-Host ("FILE {0} {1}" -f $_.FullName,$_.Length) }
+          Write-Host ("SHA256 " + (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower())
+          python -m pip install --quiet pefile
+          python -c "import pefile; pe=pefile.PE(r'$exe'); o=pe.OPTIONAL_HEADER; print('PE machine=0x%x subsystem=%d ver=%d.%d osver=%d.%d dllchars=0x%x' % (pe.FILE_HEADER.Machine,o.Subsystem,o.MajorSubsystemVersion,o.MinorSubsystemVersion,o.MajorOperatingSystemVersion,o.MinorOperatingSystemVersion,o.DllCharacteristics)); [print('IMPORT',e.dll.decode(),sorted(i.name.decode() for i in e.imports if i.name)) for e in pe.DIRECTORY_ENTRY_IMPORT]"
+          exit 0
+
+      - name: Test --gen output with Python verifier
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $gen = Join-Path $env:RUNNER_TEMP 'gen'
+          New-Item -ItemType Directory -Force -Path $gen | Out-Null
+          & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --gen $gen
+          Write-Host "GEN_EXIT=$LASTEXITCODE"
+          Get-ChildItem $gen | ForEach-Object { Write-Host ("GENFILE {0} {1}" -f $_.Name,$_.Length) }
+          Get-Content (Join-Path $gen 'lic.txt') -Raw | ForEach-Object { Write-Host $_ }
+          python tools\verify_pcs_license.py $gen
+          Write-Host "VERIFY_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw 'verify_pcs_license failed' }
+          exit 0
+
+      - name: Install license with new EXE and start driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "REGENG_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen exit $LASTEXITCODE" }
+          $text = ($out | Out-String)
+          $m = [regex]::Match($text, 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m.Success) { throw 'cannot parse expected status' }
+          $expected = $m.Groups[1].Value
+          Write-Host "EXPECTED_STATUS=$expected"
+          Write-Host '--- Parameters after install ---'
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' | ForEach-Object { Write-Host $_ }
+          Write-Host '--- sc start FancyCcV ---'
+          & sc.exe start FancyCcV | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 8
+          & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
+          $k = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          $info = $k.Info
+          $iv = [int64]$info
+          if ($iv -lt 0) { $iv += 4294967296 }
+          $hex = '0x{0:x8}' -f $iv
+          Write-Host "INFO_STATUS=$hex expected=$expected"
+          if ($hex -ne $expected) { throw "Info status mismatch: got $hex want $expected" }
+          Write-Host "Data2=$([BitConverter]::ToString($k.Data2).Replace('-','').ToLower())"
+          Write-Host "Scode=$([BitConverter]::ToString($k.Scode).Replace('-','').ToLower())"
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = 'C:\Program Files\PrimoCache\rxpcc.exe'
+          $psi.Arguments = 'ver'
+          $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+          $p = [System.Diagnostics.Process]::Start($psi)
+          try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+          $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd()
+          $p.WaitForExit(20000) | Out-Null
+          Write-Host ("RXPCC_OUT`n" + $so)
+          if ($se) { Write-Host ("RXPCC_ERR`n" + $se) }
+          Write-Host "RXPCC_VER_EXIT=$($p.ExitCode)"
+          if ($so -notmatch 'subscription is activated' -or $so -notmatch 'Valid until') { throw 'rxpcc ver did not report activated subscription' }
+          exit 0
+
+
+      - name: Real clock expiry test then restore time
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $kp = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          function Get-InfoStatus {
+            $k = Get-ItemProperty $kp
+            $iv = [int64]$k.Info
+            if ($iv -lt 0) { $iv += 4294967296 }
+            return $iv
+          }
+          $orig = Get-Date
+          Write-Host "ORIG_TIME=$($orig.ToString('o'))"
+          & sc.exe stop FancyCcV | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 5
+          $moved = $false
+          try {
+            Set-Date -Date $orig.AddYears(200) -ErrorAction Stop
+            $moved = $true
+            Write-Host "NEW_TIME=$((Get-Date).ToString('o'))"
+            & sc.exe start FancyCcV | ForEach-Object { Write-Host $_ }
+            Start-Sleep -Seconds 8
+            & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
+            $u = Get-InfoStatus
+            Write-Host ("EXPIRED_INFO=0x{0:x8}" -f $u)
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'C:\Program Files\PrimoCache\rxpcc.exe'
+            $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd()
+            $p.WaitForExit(20000) | Out-Null
+            Write-Host ("RXPCC_EXPIRED_OUT`n" + $so)
+            if ($se) { Write-Host ("RXPCC_EXPIRED_ERR`n" + $se) }
+            Write-Host "RXPCC_EXPIRED_EXIT=$($p.ExitCode)"
+            if ($u -eq 0x50000000) { Write-Host 'CLOCK_EXPIRY_OK status=0x50000000' } else { Write-Host 'CLOCK_EXPIRY_UNEXPECTED' }
+          } catch {
+            Write-Host "CLOCK_TEST_ERROR: $($_.Exception.Message)"
+          } finally {
+            try { & sc.exe stop FancyCcV | Out-Null } catch {}
+            Start-Sleep -Seconds 3
+            if ($moved) {
+              try { Set-Date -Date $orig -ErrorAction Stop; Write-Host "RESTORED_TIME=$((Get-Date).ToString('o'))" } catch { Write-Host "RESTORE_TIME_ERROR: $($_.Exception.Message)" }
+            }
+            & sc.exe start FancyCcV | Out-Null
+            Start-Sleep -Seconds 8
+            $u2 = Get-InfoStatus
+            Write-Host ("RESTORED_INFO=0x{0:x8}" -f $u2)
+            $so2 = & 'C:\Program Files\PrimoCache\rxpcc.exe' ver 2>&1 | Out-String
+            Write-Host ("RXPCC_RESTORED`n" + $so2)
+          }
+          exit 0
