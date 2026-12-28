@@ -1,0 +1,19 @@
+name: primo-ui-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe console creation and AttachConsole
+        shell: pwsh
+        run: |
+          python tools\ui_probe.py 'tools\PrimoCache_Srv_4.4.1_RegGen.exe'
+          exit 0
