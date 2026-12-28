@@ -250,7 +250,7 @@ def cmd_double_instance(a):
             t = wait_screen(sess, proc, ["Press any key to continue"], 25, dump=True)
             ok("Press any key to continue" in flat(t), "instance A waiting at prompt", t)
 
-            r = subprocess.run([a.exe], capture_output=True, timeout=40)
+            r = subprocess.run([a.exe], capture_output=True, timeout=40, stdin=subprocess.DEVNULL)
             out = (r.stdout or b"").decode("utf-8", "replace") + (r.stderr or b"").decode("utf-8", "replace")
             print("B_OUT:" + out.replace("\r", "").replace("\n", " | "), flush=True)
             ok(r.returncode == 5, "second instance exits with code 5")
@@ -276,13 +276,13 @@ def cmd_double_instance(a):
     h = k32.CreateMutexW(None, False, a.mutex)
     ok(bool(h), "python holds mutex %s" % a.mutex)
     try:
-        r = subprocess.run([a.exe], capture_output=True, timeout=40)
+        r = subprocess.run([a.exe], capture_output=True, timeout=40, stdin=subprocess.DEVNULL)
         out = (r.stdout or b"").decode("utf-8", "replace")
         ok(r.returncode == 5 and "Another instance" in out, "external mutex holder blocks EXE", out)
     finally:
         k32.CloseHandle(h)
 
-    r = subprocess.run([a.exe], capture_output=True, timeout=180)
+    r = subprocess.run([a.exe], capture_output=True, timeout=180, stdin=subprocess.DEVNULL)
     out = (r.stdout or b"").decode("utf-8", "replace")
     print("UNBLOCKED_OUT_TAIL:" + out[-600:].replace("\r", "").replace("\n", " | "), flush=True)
     ok("Another instance" not in out and "Generating " in out, "after mutex release the EXE runs normally", out)
