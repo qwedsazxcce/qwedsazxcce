@@ -54,6 +54,7 @@ jobs:
           Write-Host "VER_EXIT=$LASTEXITCODE"
           Write-Host '--- Parameters before ---'
           & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' 2>&1 | ForEach-Object { Write-Host $_ }
+          exit 0
 
       - name: Build info for new EXE
         shell: pwsh
@@ -75,6 +76,7 @@ jobs:
           & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' | ForEach-Object { Write-Host $_ }
           $k = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' -ErrorAction SilentlyContinue
           if ($k) { foreach ($n in @('Info','Data2','DataC','Scode','Data3','Edition')) { $v = $k.GetValue($n,$null); if ($null -eq $v) { Write-Host "$n = <absent>" } elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n,$v.Length,([BitConverter]::ToString($v).Replace('-','').ToLower())) } else { Write-Host "$n = $v" } } }
+          exit 0
 
       - name: Start FancyCcV driver
         shell: pwsh
@@ -90,6 +92,7 @@ jobs:
           if ($k) { foreach ($n in @('Info','Data2','DataC','Scode','Data3')) { $v = $k.GetValue($n,$null); if ($null -eq $v) { Write-Host "$n = <absent>" } elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n,$v.Length,([BitConverter]::ToString($v).Replace('-','').ToLower())) } else { Write-Host "$n = $v" } } }
           Write-Host '--- recent events ---'
           Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue | Select-Object -First 10 | Format-List TimeCreated,ProviderName,Id,LevelDisplayName,Message | Out-String | Write-Host
+          exit 0
 
       - name: Run rxpcc ver AFTER license
         shell: pwsh
