@@ -157,7 +157,10 @@ def generate(mode: str, max_iter: int = 3000000):
         raw[8:12] = cand[8:12]
         raw[0xE] = flag
         raw[0x10:0x12] = cand[2:4]
-        raw[0x16] = 0x70
+        # +0x16 is what fancyrd.sys reports as the controller "edition" code
+        # (rxprd requires it in {3,5,6,9}); 6 = Server Edition.
+        raw[0x16] = 0x06
+        raw[0x17] = 0x00
         raw[0x18:0x28] = blk
         raw[0x28:0x38] = cand[:16]
         raw[0x38:0xB8] = seed
