@@ -1,0 +1,272 @@
+name: romex-service-flow-experiment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  experiment-cache:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Install PrimoCache Server 4.4.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          Write-Host "size=$((Get-Item $exe).Length) sha256=$h"
+          $log = Join-Path $dir 'install.log'
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -PassThru
+          Start-Sleep -Seconds 25
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "KILL_SETUP_GUI FancyCcV pid=$($_.Id)"; try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 3
+          & sc.exe qc FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          exit 0
+
+      - name: Activate with delivered EXE and show baseline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "INSTALL_EXE_EXIT=$LASTEXITCODE"
+          Get-ChildItem 'C:\Program Files\PrimoCache' -Filter '*.exe' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "INSTALLED_EXE $($_.Name) $($_.Length)" }
+          $rx = 'C:\Program Files\PrimoCache\rxpcc.exe'
+          if (Test-Path $rx) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx; $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd(); $p.WaitForExit(20000) | Out-Null
+            Write-Host ("BASELINE_RXPCC_OUT`n" + $so); if ($se) { Write-Host ("BASELINE_RXPCC_ERR`n" + $se) }
+            Write-Host "BASELINE_RXPCC_EXIT=$($p.ExitCode)"
+          }
+          exit 0
+
+      - name: Experiment disable stop kill-process restart for FancyCcV
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $svc = 'FancyCcV'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          function Show-State([string]$tag) {
+            Write-Host "=== CACHE STATE: $tag ==="
+            & sc.exe qc $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            & sc.exe query $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            & sc.exe queryex $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Fancy|rxpcc|Primo' })
+            if ($procs.Count -eq 0) { Write-Host 'PROC_NONE' } else {
+              foreach ($p in $procs) { Write-Host ("PROC pid={0} name={1} path={2} cmd={3}" -f $p.ProcessId,$p.Name,$p.ExecutablePath,$p.CommandLine) }
+            }
+          }
+          Show-State 'before-disable'
+          $origStart = [int]([regex]::Match((& sc.exe qc $svc | Out-String), 'START_TYPE\s*:\s*(\d+)').Groups[1].Value)
+          Write-Host "ORIG_START_TYPE=$origStart"
+
+          Write-Host '--- disable service first ---'
+          & sc.exe config $svc 'start=' 'disabled' 2>&1 | ForEach-Object { Write-Host $_ }
+          Show-State 'after-disable-running'
+
+          Write-Host '--- try sc start while disabled (expect blocked) ---'
+          & sc.exe start $svc 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "SC_START_WHILE_DISABLED_EXIT=$LASTEXITCODE"
+          Show-State 'after-start-attempt-while-disabled'
+
+          Write-Host '--- sc stop service ---'
+          & sc.exe stop $svc 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "SC_STOP_EXIT=$LASTEXITCODE"
+          for ($i=0; $i -lt 15; $i++) {
+            Start-Sleep -Seconds 1
+            $st = (& sc.exe query $svc | Out-String)
+            Write-Host ("STOP_POLL[{0}] {1}" -f $i, (($st -replace "`r?`n", ' | ').Trim()))
+            if ($st -match 'STOPPED') { break }
+          }
+          Show-State 'after-stop'
+
+          Write-Host '--- try start again while disabled after stop ---'
+          & sc.exe start $svc 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "SC_START_AFTER_STOP_WHILE_DISABLED_EXIT=$LASTEXITCODE"
+          Show-State 'after-second-start-attempt-while-disabled'
+
+          Write-Host '--- process-kill capability check (no System kill) ---'
+          $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Fancy|rxpcc|Primo' })
+          if ($procs.Count -eq 0) {
+            Write-Host 'KILL_CHECK: no FancyCcV/rxpcc user-mode process exists; driver is kernel service, nothing to kill'
+          } else {
+            foreach ($p in $procs) { Write-Host ("KILL_CANDIDATE pid={0} name={1} path={2}" -f $p.ProcessId,$p.Name,$p.ExecutablePath) }
+          }
+
+          Write-Host '--- restore start type and start ---'
+          & sc.exe config $svc 'start=' 'boot' 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe start $svc 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "SC_START_AFTER_RESTORE_EXIT=$LASTEXITCODE"
+          for ($i=0; $i -lt 15; $i++) {
+            Start-Sleep -Seconds 1
+            $st = (& sc.exe query $svc | Out-String)
+            if ($st -match 'RUNNING') { break }
+          }
+          Show-State 'after-restore-start'
+          $k = Get-ItemProperty $key -ErrorAction SilentlyContinue
+          if ($k) { Write-Host ("RESTORED_INFO=0x{0:x8}" -f [int64]([uint32]$k.Info)) }
+          exit 0
+
+  experiment-ramdisk:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Install Primo Ramdisk 6.6.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          Write-Host "size=$((Get-Item $exe).Length) sha256=$h"
+          $log = Join-Path $dir 'install.log'
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"
+          Start-Sleep -Seconds 5
+          & sc.exe qc FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          exit 0
+
+      - name: Activate with delivered EXE and reload device to baseline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "INSTALL_EXE_EXIT=$LASTEXITCODE"
+          $m = [regex]::Match(($out | Out-String), 'EXPECTED=(0x[0-9a-f]{8})')
+          if ($m.Success) { Write-Host "EXPECTED_STATUS=$($m.Groups[1].Value)" }
+          $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+          foreach ($d in $devs) {
+            Write-Host "BASELINE_PNP_DEV $($d.InstanceId) status=$($d.Status) problem=$($d.Problem) name=$($d.FriendlyName)"
+            try { Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $_" }
+            Start-Sleep -Seconds 2
+            try { Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $_" }
+            Start-Sleep -Seconds 3
+          }
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          $k = Get-ItemProperty $key -ErrorAction SilentlyContinue
+          if ($k -and $null -ne $k.Info) { Write-Host ("BASELINE_INFO=0x{0:x8}" -f [int64]([uint32]$k.Info)) }
+          Get-ChildItem 'C:\Program Files\Primo Ramdisk' -Filter '*.exe' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "INSTALLED_EXE $($_.Name) $($_.Length)" }
+          exit 0
+
+      - name: Experiment disable stop kill-process PnP restart for FancyRd
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $svc = 'FancyRd'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          function Invoke-Rxprd([string]$tag) {
+            if (-not $rx) { Write-Host "RXPRD_NOT_FOUND"; return }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName; $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd(); $p.WaitForExit(20000) | Out-Null
+            Write-Host ("RXPRD[$tag] EXIT=$($p.ExitCode) OUT=" + (($so -replace "`r?`n", ' | ').Trim()) + " ERR=" + (($se -replace "`r?`n", ' | ').Trim()))
+          }
+          function Show-State([string]$tag) {
+            Write-Host "=== RAMDISK STATE: $tag ==="
+            & sc.exe qc $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            & sc.exe query $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            & sc.exe queryex $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Fancy|rxprd|Primo' })
+            if ($procs.Count -eq 0) { Write-Host 'PROC_NONE' } else {
+              foreach ($p in $procs) { Write-Host ("PROC pid={0} name={1} path={2} cmd={3}" -f $p.ProcessId,$p.Name,$p.ExecutablePath,$p.CommandLine) }
+            }
+            $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+            foreach ($d in $devs) { Write-Host "PNP $($d.InstanceId) status=$($d.Status) problem=$($d.Problem) name=$($d.FriendlyName)" }
+          }
+          Show-State 'before-disable'
+          Invoke-Rxprd 'baseline'
+          $origStart = [int]([regex]::Match((& sc.exe qc $svc | Out-String), 'START_TYPE\s*:\s*(\d+)').Groups[1].Value)
+          Write-Host "ORIG_START_TYPE=$origStart"
+          $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+          $dev = $devs | Select-Object -First 1
+
+          try {
+            Write-Host '--- disable service first ---'
+            & sc.exe config $svc 'start=' 'disabled' 2>&1 | ForEach-Object { Write-Host $_ }
+            Show-State 'after-disable-running'
+
+            Write-Host '--- try sc start while disabled (already running) ---'
+            & sc.exe start $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            Write-Host "SC_START_WHILE_DISABLED_EXIT=$LASTEXITCODE"
+
+            Write-Host '--- sc stop running kernel service ---'
+            & sc.exe stop $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            Write-Host "SC_STOP_EXIT=$LASTEXITCODE"
+            for ($i=0; $i -lt 10; $i++) {
+              Start-Sleep -Seconds 1
+              $st = (& sc.exe query $svc | Out-String)
+              Write-Host ("STOP_POLL[{0}] {1}" -f $i, (($st -replace "`r?`n", ' | ').Trim()))
+              if ($st -match 'STOPPED') { break }
+            }
+            Show-State 'after-stop-attempt'
+
+            Write-Host '--- process kill capability check ---'
+            $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'Fancy|rxprd|Primo' })
+            if ($procs.Count -eq 0) {
+              Write-Host 'KILL_CHECK: no FancyRd/rxprd user-mode process exists; kernel driver is not a killable process'
+            } else {
+              foreach ($p in $procs) { Write-Host ("KILL_CANDIDATE pid={0} name={1} path={2}" -f $p.ProcessId,$p.Name,$p.ExecutablePath) }
+            }
+
+            if ($dev) {
+              Write-Host '--- PnP disable device (attempt unload driver while service disabled) ---'
+              try { Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop; Write-Host 'PNP_DISABLE_OK' } catch { Write-Host "PNP_DISABLE_ERR $($_.Exception.Message)" }
+              Start-Sleep -Seconds 3
+              Show-State 'after-pnp-disable'
+              Invoke-Rxprd 'after-pnp-disable'
+
+              Write-Host '--- PnP enable device while service start type is disabled ---'
+              try { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop; Write-Host 'PNP_ENABLE_WHILE_DISABLED_OK' } catch { Write-Host "PNP_ENABLE_WHILE_DISABLED_ERR $($_.Exception.Message)" }
+              Start-Sleep -Seconds 3
+              Show-State 'after-pnp-enable-while-service-disabled'
+              Invoke-Rxprd 'after-pnp-enable-while-disabled'
+            } else {
+              Write-Host 'NO_PNP_DEVICE_FOUND'
+            }
+          } finally {
+            Write-Host '--- finally: restore start type and device ---'
+            & sc.exe config $svc 'start=' 'boot' 2>&1 | ForEach-Object { Write-Host $_ }
+            Start-Sleep -Seconds 1
+            if ($dev) {
+              try { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+              Start-Sleep -Seconds 2
+              & pnputil.exe /restart-device $dev.InstanceId 2>&1 | ForEach-Object { Write-Host $_ }
+              Start-Sleep -Seconds 3
+            }
+            Show-State 'after-finally-restore'
+            Invoke-Rxprd 'after-finally-restore'
+            $k = Get-ItemProperty $key -ErrorAction SilentlyContinue
+            if ($k -and $null -ne $k.Info) { Write-Host ("FINAL_INFO=0x{0:x8}" -f [int64]([uint32]$k.Info)) }
+          }
+          exit 0
