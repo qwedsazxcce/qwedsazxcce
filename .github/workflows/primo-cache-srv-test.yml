@@ -14,10 +14,10 @@ jobs:
       - name: Checkout tools
         uses: actions/checkout@v4
 
-      - name: Download installer (no install yet)
+      - name: Download and install PrimoCache Server 4.4.1
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
+          $ErrorActionPreference = 'Continue'
           $dir = Join-Path $env:RUNNER_TEMP 'pcs'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $exe = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
@@ -26,52 +26,34 @@ jobs:
           $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
           Write-Host "size=$((Get-Item $exe).Length) sha256=$h"
           if ($h -ne 'cf5b1669b882483e549ee886e3d00124812e3c1b5bf5aae2a5d73b2a12c160b4') { throw "unexpected installer hash $h" }
-
-      - name: Silent install with timeout and diagnostics
-        shell: pwsh
-        timeout-minutes: 8
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $dir = Join-Path $env:RUNNER_TEMP 'pcs'
-          $exe = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
           $log = Join-Path $dir 'install.log'
-          Write-Host "START_INSTALL $(Get-Date -Format o)"
           $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -PassThru
-          if (-not $p.WaitForExit(180000)) {
-            Write-Host "INSTALL_STILL_RUNNING after 180s, pid=$($p.Id)"
-            Get-Process | Sort-Object StartTime -Descending -ErrorAction SilentlyContinue | Select-Object -First 15 | ForEach-Object { Write-Host ("PROC {0} pid={1} title=[{2}] start={3}" -f $_.Name,$_.Id,$_.MainWindowTitle,$_.StartTime) }
-            try { $p.Kill() } catch {}
-          } else {
-            Write-Host "INSTALL_EXIT=$($p.ExitCode) at $(Get-Date -Format o)"
-          }
+          Start-Sleep -Seconds 25
+          Write-Host "after 25s: installer_exited=$($p.HasExited)"
+          # The installer starts the activation GUI (FancyCcV.exe) and waits for it; kill GUI + installer so CLI can run.
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "KILL FancyCcV pid=$($_.Id) title=[$($_.MainWindowTitle)]"; try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { Write-Host 'KILL setup wrapper'; try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
           Start-Sleep -Seconds 3
           Write-Host '--- setup log tail ---'
-          Get-ChildItem $dir -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ("LOGFILE {0} {1}" -f $_.Name,$_.Length) }
-          if (Test-Path $log) { Get-Content $log -Tail 60 | ForEach-Object { Write-Host "LOG: $_" } }
+          if (Test-Path $log) { Get-Content $log -Tail 12 | ForEach-Object { Write-Host "LOG: $_" } }
           Write-Host '--- service ---'
           & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
           & sc.exe qc FancyCcV | ForEach-Object { Write-Host $_ }
           Write-Host '--- service reg ---'
           & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV' /s | ForEach-Object { Write-Host $_ }
-          Write-Host '--- known install dirs ---'
-          foreach ($d in @('C:\Program Files\PrimoCache','C:\Program Files (x86)\PrimoCache','C:\Program Files\PrimoCache Server','C:\Program Files (x86)\PrimoCache Server')) {
-            if (Test-Path $d) { Write-Host "DIR $d"; Get-ChildItem $d -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ("  ITEM {0} {1}" -f $_.FullName,$_.Length) } }
-          }
 
       - name: Run rxpcc ver BEFORE license
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          $rx = $null
-          foreach ($d in @('C:\Program Files\PrimoCache','C:\Program Files (x86)\PrimoCache','C:\Program Files\PrimoCache Server','C:\Program Files (x86)\PrimoCache Server')) {
-            if (Test-Path $d) { $f = Get-ChildItem $d -Recurse -Filter 'rxpcc.exe' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($f) { $rx = $f; break } }
-          }
-          if (-not $rx) { Write-Host 'RXPCC_NOT_FOUND'; exit 0 }
-          Write-Host "RXPCC=$($rx.FullName)"
-          & $rx.FullName ver 2>&1 | ForEach-Object { Write-Host "OUT: $_" }
+          $rx = 'C:\Program Files\PrimoCache\rxpcc.exe'
+          Write-Host "RXPCC=$rx exists=$(Test-Path $rx)"
+          & $rx ver 2>&1 | ForEach-Object { Write-Host "OUT: $_" }
           Write-Host "VER_EXIT=$LASTEXITCODE"
-          Write-Host '--- Romex SOFTWARE reg ---'
-          & reg.exe query 'HKLM\SOFTWARE\Romex Software' /s 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host '--- Parameters before ---'
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' 2>&1 | ForEach-Object { Write-Host $_ }
 
       - name: Build info for new EXE
         shell: pwsh
@@ -94,35 +76,28 @@ jobs:
           $k = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' -ErrorAction SilentlyContinue
           if ($k) { foreach ($n in @('Info','Data2','DataC','Scode','Data3','Edition')) { $v = $k.GetValue($n,$null); if ($null -eq $v) { Write-Host "$n = <absent>" } elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n,$v.Length,([BitConverter]::ToString($v).Replace('-','').ToLower())) } else { Write-Host "$n = $v" } } }
 
-      - name: Try reload driver with sc stop/start
+      - name: Start FancyCcV driver
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          Write-Host '--- stop ---'
-          & sc.exe stop FancyCcV | ForEach-Object { Write-Host $_ }
-          Start-Sleep -Seconds 5
-          & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
-          Write-Host '--- start ---'
+          Write-Host '--- sc start FancyCcV ---'
           & sc.exe start FancyCcV | ForEach-Object { Write-Host $_ }
-          Start-Sleep -Seconds 6
+          Start-Sleep -Seconds 8
           & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
-          Write-Host '--- Parameters after reload ---'
+          Write-Host '--- Parameters after driver start ---'
           & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' | ForEach-Object { Write-Host $_ }
           $k = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' -ErrorAction SilentlyContinue
           if ($k) { foreach ($n in @('Info','Data2','DataC','Scode','Data3')) { $v = $k.GetValue($n,$null); if ($null -eq $v) { Write-Host "$n = <absent>" } elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n,$v.Length,([BitConverter]::ToString($v).Replace('-','').ToLower())) } else { Write-Host "$n = $v" } } }
+          Write-Host '--- recent events ---'
+          Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue | Select-Object -First 10 | Format-List TimeCreated,ProviderName,Id,LevelDisplayName,Message | Out-String | Write-Host
 
-      - name: Run rxpcc ver AFTER license/reload
+      - name: Run rxpcc ver AFTER license
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          $rx = $null
-          foreach ($d in @('C:\Program Files\PrimoCache','C:\Program Files (x86)\PrimoCache','C:\Program Files\PrimoCache Server','C:\Program Files (x86)\PrimoCache Server')) {
-            if (Test-Path $d) { $f = Get-ChildItem $d -Recurse -Filter 'rxpcc.exe' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($f) { $rx = $f; break } }
-          }
-          if (-not $rx) { Write-Host 'RXPCC_NOT_FOUND'; exit 1 }
-          Write-Host "RXPCC=$($rx.FullName)"
+          $rx = 'C:\Program Files\PrimoCache\rxpcc.exe'
           $psi = New-Object System.Diagnostics.ProcessStartInfo
-          $psi.FileName = $rx.FullName
+          $psi.FileName = $rx
           $psi.Arguments = 'ver'
           $psi.UseShellExecute = $false
           $psi.CreateNoWindow = $true
@@ -136,5 +111,6 @@ jobs:
             Write-Host ("RXPCC_ERR " + $p.StandardError.ReadToEnd())
             Write-Host "RXPCC_VER_EXIT=$($p.ExitCode)"
           } else { try { $p.Kill() } catch {}; Write-Host 'RXPCC_TIMEOUT' }
-          Write-Host '--- event log recent ---'
-          Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue | Select-Object -First 15 | Format-List TimeCreated,ProviderName,Id,LevelDisplayName,Message | Out-String | Write-Host
+          Write-Host '--- reg after rxpcc ---'
+          $k = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' -ErrorAction SilentlyContinue
+          if ($k) { foreach ($n in @('Info','Data2','DataC','Scode','Data3')) { $v = $k.GetValue($n,$null); if ($null -eq $v) { Write-Host "$n = <absent>" } elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n,$v.Length,([BitConverter]::ToString($v).Replace('-','').ToLower())) } else { Write-Host "$n = $v" } } }
