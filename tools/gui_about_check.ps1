@@ -162,8 +162,19 @@ Start-Sleep -Seconds 7
 
 $wins = Get-TargetWindows
 Write-Host "TOPLEVEL_COUNT=$($wins.Count)"
+$wi = 0
 foreach ($w in $wins) {
   Write-Host ("TOP hwnd=0x{0:x} pid={1} vis={2} class=[{3}] title=[{4}] {5}x{6}" -f $w.Hwnd.ToInt64(), $w.Pid, $w.Visible, $w.Class, $w.Title, $w.W, $w.H)
+  if ($w.Visible -and $w.Area -gt 500) {
+    $wi++
+    $slug = ($w.Title -replace '[^A-Za-z0-9]+', '_')
+    if ($slug.Length -gt 24) { $slug = $slug.Substring(0,24) }
+    $sp = Join-Path $OutDir ("top{0}_{1}.png" -f $wi, $slug)
+    $ok = [W32]::Shot($w.Hwnd, $sp)
+    Write-Host ("TOP_SHOT {0} ok={1}" -f (Split-Path $sp -Leaf), $ok)
+    $ct = [W32]::ChildTexts($w.Hwnd)
+    if ($ct.Length -gt 0 -and $ct.Length -lt 4000) { Write-Host ("TOP_TEXTS[{0}] {1}" -f $wi, ($ct -replace "`r?`n", ' | ')) }
+  }
 }
 $main = $wins | Where-Object { $_.Visible -and $_.Area -gt 1000 } | Sort-Object Area -Descending | Select-Object -First 1
 if ($null -eq $main) {
@@ -226,4 +237,34 @@ foreach ($t in $cmdTargets) {
   Write-Host ("NEW_DIALOGS[{0}]={1}" -f $i, ($nd | Measure-Object).Count)
 }
 
+if ($cmdTargets.Count -eq 0) {
+  Write-Host 'NO_MENU_CMD_TARGETS_TRY_UIA'
+  try {
+    Add-Type -AssemblyName UIAutomationClient | Out-Null
+    Add-Type -AssemblyName UIAutomationTypes | Out-Null
+    $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($main.Hwnd)
+    $cond = [System.Windows.Automation.Condition]::TrueCondition
+    $els = $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    $cand = @()
+    foreach ($e in $els) {
+      try {
+        $nm = $e.Current.Name
+        if ($nm -match '(?i)about|关于|license|授权|许可|register|注册') { $cand += $e }
+      } catch {}
+    }
+    Write-Host "UIA_ABOUT_CANDIDATES=$($cand.Count)"
+    foreach ($e in $cand) {
+      try {
+        $nm = $e.Current.Name; $ct = $e.Current.ControlType.ProgrammaticName
+        Write-Host "UIA_TRY name=[$nm] type=$ct"
+        $pat = $null
+        if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) { $pat.Invoke(); Write-Host 'UIA_INVOKE_OK' }
+        elseif ($e.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) { $pat.Expand(); Write-Host 'UIA_EXPAND_OK' }
+        Start-Sleep -Milliseconds 800
+        $nd = Check-NewDialogs 'uia'
+        Write-Host "NEW_DIALOGS[uia]=$(($nd | Measure-Object).Count)"
+      } catch { Write-Host "UIA_TRY_FAIL $_" }
+    }
+  } catch { Write-Host "UIA_ABOUT_SCAN_FAIL $_" }
+}
 Write-Host 'GUI_INSPECT_DONE'
