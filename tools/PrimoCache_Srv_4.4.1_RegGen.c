@@ -50,9 +50,26 @@ __declspec(dllimport) LONG __stdcall RegSetValueExA(HKEY key, const char *name, 
                                                     DWORD type, const u8 *data, DWORD len);
 __declspec(dllimport) LONG __stdcall RegDeleteValueA(HKEY key, const char *name);
 __declspec(dllimport) LONG __stdcall RegCloseKey(HKEY key);
+__declspec(dllimport) LONG __stdcall RegOpenKeyExA(HKEY key, const char *sub, DWORD opt, DWORD sam, HKEY *out);
+__declspec(dllimport) LONG __stdcall RegQueryValueExA(HKEY key, const char *name, DWORD *rsv,
+                                                      DWORD *type, u8 *data, DWORD *len);
+__declspec(dllimport) void * __stdcall OpenSCManagerA(const char *machine, const char *db, DWORD access);
+__declspec(dllimport) void * __stdcall OpenServiceA(void *scm, const char *name, DWORD access);
+__declspec(dllimport) int __stdcall CloseServiceHandle(void *h);
+__declspec(dllimport) int __stdcall QueryServiceConfigA(void *svc, void *buf, DWORD size, DWORD *needed);
+__declspec(dllimport) int __stdcall ChangeServiceConfigA(void *svc, DWORD type, DWORD start, DWORD errc,
+                                                         const char *bin, const char *group, DWORD *tag,
+                                                         const char *deps, const char *user,
+                                                         const char *pwd, const char *name);
+__declspec(dllimport) int __stdcall QueryServiceStatus(void *svc, void *status);
+__declspec(dllimport) int __stdcall ControlService(void *svc, DWORD ctrl, void *status);
+__declspec(dllimport) int __stdcall StartServiceA(void *svc, DWORD argc, const char **argv);
+__declspec(dllimport) void __stdcall Sleep(DWORD ms);
+__declspec(dllimport) DWORD __stdcall GetLastError(void);
 
 #define HKEY_LOCAL_MACHINE ((HKEY)0x80000002u)
 #define REG_BINARY 3
+#define REG_DWORD 4
 #define KEY_QUERY_VALUE 1
 #define KEY_SET_VALUE 2
 #define GENERIC_WRITE 0x40000000u
@@ -60,6 +77,44 @@ __declspec(dllimport) LONG __stdcall RegCloseKey(HKEY key);
 #define FILE_ATTRIBUTE_NORMAL 0x80
 
 #define PARAMS_KEY "SYSTEM\\CurrentControlSet\\Services\\FancyCcV\\Parameters"
+
+#define SERVICE_NAME "FancyCcV"
+#define SC_MANAGER_CONNECT 1
+#define SERVICE_QUERY_CONFIG 1
+#define SERVICE_CHANGE_CONFIG 2
+#define SERVICE_QUERY_STATUS 4
+#define SERVICE_START 0x10
+#define SERVICE_STOP 0x20
+#define SERVICE_NO_CHANGE 0xFFFFFFFFu
+#define SERVICE_DISABLED 4
+#define SERVICE_CONTROL_STOP 1
+#define SERVICE_STOPPED 1
+#define SERVICE_START_PENDING 2
+#define SERVICE_STOP_PENDING 3
+#define SERVICE_RUNNING 4
+#define ERROR_SERVICE_ALREADY_RUNNING 1056
+
+typedef struct {
+    DWORD dwServiceType;
+    DWORD dwStartType;
+    DWORD dwErrorControl;
+    const char *lpBinaryPathName;
+    const char *lpLoadOrderGroup;
+    DWORD dwTagId;
+    const char *lpDependencies;
+    const char *lpServiceStartName;
+    const char *lpDisplayName;
+} QSVC_CONFIGA;
+
+typedef struct {
+    DWORD dwServiceType;
+    DWORD dwCurrentState;
+    DWORD dwControlsAccepted;
+    DWORD dwWin32ExitCode;
+    DWORD dwServiceSpecificExitCode;
+    DWORD dwCheckPoint;
+    DWORD dwWaitHint;
+} SVC_STATUS;
 
 /* ---------- tiny string / output helpers ---------- */
 static char g_out[8192];
@@ -73,6 +128,10 @@ static void out_hexbyte(u8 b) {
     out_ch(h[b >> 4]); out_ch(h[b & 15]);
 }
 static void out_hex(const u8 *p, u32 n) { for (u32 i = 0; i < n; i++) out_hexbyte(p[i]); }
+static void out_hex32(u32 v) {
+    static const char h[] = "0123456789abcdef";
+    for (int i = 28; i >= 0; i -= 4) out_ch(h[(v >> i) & 15]);
+}
 static void out_dec(u32 v) {
     char t[12]; int n = 0;
     if (!v) { out_ch('0'); return; }
@@ -402,7 +461,24 @@ static int write_lic_txt(const char *dir) {
         && write_file_join(dir, "data3_raw.bin", g_raw, 184);
 }
 
-/* ---------- registry install ---------- */
+/* ---------- registry install / automatic service flow ---------- */
+static int read_info_dword(u32 *val) {
+    HKEY h = NULL;
+    DWORD type = 0, len = 4;
+    u32 v = 0;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, PARAMS_KEY, 0, KEY_QUERY_VALUE, &h) != 0) return 0;
+    LONG r = RegQueryValueExA(h, "Info", NULL, &type, (u8*)&v, &len);
+    RegCloseKey(h);
+    if (r != 0 || type != REG_DWORD || len != 4) return 0;
+    *val = v;
+    return 1;
+}
+
+static int set_service_start_type(void *svc, DWORD start_type) {
+    return ChangeServiceConfigA(svc, SERVICE_NO_CHANGE, start_type, SERVICE_NO_CHANGE,
+                                NULL, NULL, NULL, NULL, NULL, NULL, NULL) != 0;
+}
+
 static LONG install_registry(void) {
     HKEY h = NULL;
     DWORD disp = 0;
@@ -415,6 +491,148 @@ static LONG install_registry(void) {
     RegCloseKey(h);
     if (r1 != 0) return r1;
     if (r2 != 0) return r2;
+    return 0;
+}
+
+static int status_is_valid(u32 v) {
+    return (v & 0xFFFF0000u) == 0x90000000u;
+}
+
+/* Full flow: disable service -> stop service -> write license -> restore start type
+ * -> start service -> query Info -> print reboot notice. */
+static u32 install_full_flow(void) {
+    void *scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) {
+        out_str("ERROR: OpenSCManager failed, code="); out_dec(GetLastError());
+        out_str(" (run as Administrator)\r\n"); out_flush();
+        return 4;
+    }
+    void *svc = OpenServiceA(scm, SERVICE_NAME,
+                             SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG |
+                             SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+    if (!svc) {
+        out_str("ERROR: OpenService "); out_str(SERVICE_NAME); out_str(" failed, code=");
+        out_dec(GetLastError()); out_str(" (is PrimoCache Server installed?)\r\n");
+        out_flush(); CloseServiceHandle(scm); return 4;
+    }
+
+    static char cfg[4096];
+    DWORD needed = 0;
+    if (!QueryServiceConfigA(svc, cfg, sizeof(cfg), &needed)) {
+        out_str("ERROR: QueryServiceConfig failed, code="); out_dec(GetLastError());
+        out_str("\r\n"); out_flush();
+        CloseServiceHandle(svc); CloseServiceHandle(scm); return 4;
+    }
+    DWORD orig_start = ((QSVC_CONFIGA*)cfg)->dwStartType;
+
+    SVC_STATUS st;
+    mem_zero(&st, sizeof(st));
+    int qok = QueryServiceStatus(svc, &st);
+    DWORD initial_state = qok ? st.dwCurrentState : 0;
+    int was_running = (qok && initial_state == SERVICE_RUNNING);
+    out_str("SERVICE_NAME="); out_str(SERVICE_NAME); out_str("\r\n");
+    out_str("SERVICE_ORIGINAL_START_TYPE="); out_dec(orig_start);
+    out_str(" INITIAL_STATE="); out_dec(initial_state); out_str("\r\n");
+
+    /* 1. Disable the service first so it cannot be auto-started while we edit the license. */
+    if (!set_service_start_type(svc, SERVICE_DISABLED)) {
+        out_str("ERROR: failed to disable service, code="); out_dec(GetLastError());
+        out_str("\r\n"); out_flush();
+        CloseServiceHandle(svc); CloseServiceHandle(scm); return 4;
+    }
+    out_str("STEP1 SERVICE_DISABLED ok\r\n");
+
+    /* 2. Stop the service and wait until STOPPED. */
+    DWORD state = initial_state;
+    if (qok && state != SERVICE_STOPPED) {
+        ControlService(svc, SERVICE_CONTROL_STOP, &st);
+        for (int i = 0; i < 40; i++) {
+            Sleep(500);
+            mem_zero(&st, sizeof(st));
+            if (!QueryServiceStatus(svc, &st)) break;
+            state = st.dwCurrentState;
+            if (state == SERVICE_STOPPED) break;
+        }
+    }
+    if (!qok || state != SERVICE_STOPPED) {
+        set_service_start_type(svc, orig_start);
+        out_str("ERROR: unable to stop "); out_str(SERVICE_NAME);
+        out_str(" driver (state="); out_dec(state);
+        out_str("). Service start type restored. Close active cache volumes/reboot and retry.\r\n");
+        out_flush();
+        CloseServiceHandle(svc); CloseServiceHandle(scm); return 5;
+    }
+    out_str("STEP2 SERVICE_STOPPED ok\r\n");
+
+    /* 3. Write license to registry. */
+    LONG rr = install_registry();
+    if (rr != 0) {
+        set_service_start_type(svc, orig_start);
+        if (was_running) StartServiceA(svc, 0, NULL);
+        out_str("ERROR: registry write failed, code="); out_dec((u32)rr);
+        out_str(" (run as Administrator; service start type restored)\r\n"); out_flush();
+        CloseServiceHandle(svc); CloseServiceHandle(scm); return 4;
+    }
+    out_str("STEP3 REGISTRY_WRITTEN ok\r\n");
+
+    /* 4. Restore original service start type. */
+    if (!set_service_start_type(svc, orig_start)) {
+        out_str("WARN: failed to restore service start type, code="); out_dec(GetLastError());
+        out_str("\r\n");
+    } else {
+        out_str("STEP4 SERVICE_START_TYPE_RESTORED="); out_dec(orig_start); out_str("\r\n");
+    }
+
+    /* 5. Start the service to let the driver verify the license immediately. */
+    mem_zero(&st, sizeof(st));
+    int qok2 = QueryServiceStatus(svc, &st);
+    state = qok2 ? st.dwCurrentState : 0;
+    if (state != SERVICE_RUNNING) {
+        int sr = StartServiceA(svc, 0, NULL);
+        DWORD se = sr ? 0 : GetLastError();
+        if (!sr && se != ERROR_SERVICE_ALREADY_RUNNING) {
+            out_str("STEP5 SERVICE_START failed code="); out_dec(se); out_str("\r\n");
+        } else {
+            out_str("STEP5 SERVICE_START requested\r\n");
+        }
+        for (int i = 0; i < 40; i++) {
+            Sleep(500);
+            mem_zero(&st, sizeof(st));
+            if (!QueryServiceStatus(svc, &st)) break;
+            state = st.dwCurrentState;
+            if (state == SERVICE_RUNNING) break;
+        }
+    }
+    out_str("SERVICE_FINAL_STATE="); out_dec(state); out_str("\r\n");
+
+    /* 6. Query the registration result (Info value written by the driver after load). */
+    u32 info = 0;
+    int has_info = 0;
+    for (int i = 0; i < 12; i++) {
+        if (read_info_dword(&info)) {
+            has_info = 1;
+            if (status_is_valid(info)) break;
+        }
+        Sleep(500);
+    }
+    out_str("INFO_STATUS=");
+    if (has_info) { out_str("0x"); out_hex32(info); } else out_str("<absent>");
+    out_str(" EXPECTED=0x"); out_hex32(g_expected_status);
+    if (has_info && status_is_valid(info)) {
+        out_str(" QUERY_RESULT=OK\r\n");
+    } else {
+        out_str(" QUERY_RESULT=PENDING_REBOOT\r\n");
+    }
+
+    if (state == SERVICE_RUNNING && has_info && status_is_valid(info)) {
+        out_str("INSTALL_SUCCESS: license is active now (driver RUNNING).\r\n");
+    } else {
+        out_str("INSTALL_WRITTEN: license was written; driver will apply it on next boot.\r\n");
+    }
+    out_str("PLEASE RESTART WINDOWS to finish activation cleanly.\r\n");
+    out_flush();
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
     return 0;
 }
 
@@ -449,11 +667,11 @@ static u32 run(void) {
     if (str_eq(a1, "--help") || str_eq(a1, "-h") || str_eq(a1, "/?")) {
         out_str("PrimoCache Server 4.4.1 RegGen (x86, XP compatible)\r\n");
         out_str("Usage:\r\n");
-        out_str("  PrimoCache_Srv_4.4.1_RegGen.exe                 generate license and install to registry\r\n");
+        out_str("  PrimoCache_Srv_4.4.1_RegGen.exe                 full auto: disable/stop FancyCcV, write license, restore/start, query info, prompt reboot\r\n");
         out_str("  PrimoCache_Srv_4.4.1_RegGen.exe --install       same as above\r\n");
         out_str("  PrimoCache_Srv_4.4.1_RegGen.exe --gen [DIR]     only write scode.bin/data3.bin/data3_raw.bin/lic.txt\r\n");
         out_str("Registry: HKLM\\SYSTEM\\CurrentControlSet\\Services\\FancyCcV\\Parameters (Data3, Scode; delete Info)\r\n");
-        out_str("Reboot Windows after install to let the FancyCcV boot filter driver apply the license.\r\n");
+        out_str("Automatic install flow handles FancyCcV service; reboot Windows when prompted.\r\n");
         out_flush();
         return 0;
     }
@@ -499,16 +717,7 @@ static u32 run(void) {
         return 0;
     }
 
-    LONG rr = install_registry();
-    if (rr != 0) {
-        out_str("ERROR: registry write failed, code="); out_dec((u32)rr);
-        out_str(" (run as Administrator)\r\n"); out_flush();
-        return 4;
-    }
-    out_str("INSTALLED to HKLM\\SYSTEM\\CurrentControlSet\\Services\\FancyCcV\\Parameters\r\n");
-    out_str("Please restart Windows so the FancyCcV driver applies the new license.\r\n");
-    out_flush();
-    return 0;
+    return install_full_flow();
 }
 
 void __stdcall entry(void) {
