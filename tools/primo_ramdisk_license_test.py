@@ -120,7 +120,8 @@ def simulate_driver(buf: bytes, now_ft: int):
     return (0x90000000 | rem) if perm else rem
 
 
-def generate(mode: str, max_iter: int = 3000000):
+def generate(mode: str, max_iter: int = 3000000, min_days: int = 0, max_days: int = 65535,
+             min_rem: int = 0, max_rem: int = 65535):
     now_ft = int((time.time() + 11644473600) * 10 ** 7)
     it = 0
     while it < max_iter:
@@ -134,8 +135,13 @@ def generate(mode: str, max_iter: int = 3000000):
         else:
             if cand[0] != 0x54:
                 continue
+        days = int.from_bytes(cand[2:4], "little")
+        if days < min_days or days > max_days:
+            continue
         rem = trial_status(cand, now_ft)
         if rem is None:
+            continue
+        if rem < min_rem or rem > max_rem:
             continue
         if mode == "permanent":
             while True:
@@ -184,6 +190,7 @@ def generate(mode: str, max_iter: int = 3000000):
             "raw_data3": bytes(raw),
             "encoded_data3": enc,
             "remaining_days": rem,
+            "allowed_days": days,
             "expected_status": "0x%08x" % status,
             "permanent": mode == "permanent",
             "now_filetime": now_ft,
@@ -195,11 +202,29 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["permanent", "term"], default="permanent")
     ap.add_argument("--outdir", default=".")
-    ap.add_argument("--max-iter", type=int, default=3000000)
+    ap.add_argument("--max-iter", type=int, default=10000000)
+    ap.add_argument("--min-days", type=int, default=None,
+                    help="minimum allowed_days (cand[2:4]); default 60000 for permanent, 0 for term")
+    ap.add_argument("--max-days", type=int, default=65535,
+                    help="maximum allowed_days (cand[2:4])")
+    ap.add_argument("--min-rem", type=int, default=None,
+                    help="minimum remaining_days at generation time; default 45000 for permanent")
+    ap.add_argument("--max-rem", type=int, default=65535,
+                    help="maximum remaining_days at generation time")
     args = ap.parse_args()
+    min_days = args.min_days
+    min_rem = args.min_rem
+    if min_days is None:
+        min_days = 60000 if args.mode == "permanent" else 0
+    if min_rem is None:
+        min_rem = 45000 if args.mode == "permanent" else 0
+    if min_days > args.max_days:
+        ap.error("--min-days must not exceed --max-days")
+    if min_rem > args.max_rem:
+        ap.error("--min-rem must not exceed --max-rem")
     os.makedirs(args.outdir, exist_ok=True)
     t0 = time.time()
-    info = generate(args.mode, args.max_iter)
+    info = generate(args.mode, args.max_iter, min_days, args.max_days, min_rem, args.max_rem)
     dt = time.time() - t0
     scode = info.pop("scode_bin")
     raw = info.pop("raw_data3")
