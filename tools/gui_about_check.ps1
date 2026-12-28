@@ -1,7 +1,8 @@
 param(
   [Parameter(Mandatory=$true)][string]$ExePath,
   [Parameter(Mandatory=$true)][string]$ProcName,
-  [Parameter(Mandatory=$true)][string]$OutDir
+  [Parameter(Mandatory=$true)][string]$OutDir,
+  [string]$ClickRels = ''
 )
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Drawing
@@ -31,6 +32,8 @@ public class W32 {
     [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr m, int pos);
     [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr m);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
 
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 
@@ -74,6 +77,14 @@ public class W32 {
         return sb.ToString();
     }
     public static bool PostCmd(IntPtr h, int id) { return PostMessage(h, 0x111, (IntPtr)id, IntPtr.Zero); }
+    public static void ClickRel(IntPtr h, int relX, int relY) {
+        RECT r; GetWindowRect(h, out r);
+        SetCursorPos(r.Left + relX, r.Top + relY);
+        System.Threading.Thread.Sleep(120);
+        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(60);
+        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+    }
     public static bool Focus(IntPtr h) { ShowWindow(h, 9); return SetForegroundWindow(h); }
     public static bool Shot(IntPtr h, string path) {
         int[] rc = Rect(h);
@@ -266,5 +277,20 @@ if ($cmdTargets.Count -eq 0) {
       } catch { Write-Host "UIA_TRY_FAIL $_" }
     }
   } catch { Write-Host "UIA_ABOUT_SCAN_FAIL $_" }
+}
+if ($ClickRels.Length -gt 0) {
+  $ci = 0
+  foreach ($pair in ($ClickRels -split ';')) {
+    $parts = $pair -split ','
+    if ($parts.Length -ne 2) { continue }
+    $ci++
+    $rx = [int]$parts[0]; $ry = [int]$parts[1]
+    Write-Host ("CLICK_REL[{0}] {1},{2}" -f $ci, $rx, $ry)
+    [W32]::Focus($main.Hwnd) | Out-Null
+    Start-Sleep -Milliseconds 400
+    [W32]::ClickRel($main.Hwnd, $rx, $ry)
+    $nd = Check-NewDialogs ("click$ci")
+    Write-Host ("NEW_DIALOGS[click{0}]={1}" -f $ci, ($nd | Measure-Object).Count)
+  }
 }
 Write-Host 'GUI_INSPECT_DONE'
