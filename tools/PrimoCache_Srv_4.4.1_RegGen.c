@@ -554,15 +554,13 @@ static u32 install_full_flow(void) {
             if (state == SERVICE_STOPPED) break;
         }
     }
-    if (!qok || state != SERVICE_STOPPED) {
-        set_service_start_type(svc, orig_start);
-        out_str("ERROR: unable to stop "); out_str(SERVICE_NAME);
-        out_str(" driver (state="); out_dec(state);
-        out_str("). Service start type restored. Close active cache volumes/reboot and retry.\r\n");
-        out_flush();
-        CloseServiceHandle(svc); CloseServiceHandle(scm); return 5;
+    int stop_ok = (qok && state == SERVICE_STOPPED);
+    if (stop_ok) {
+        out_str("STEP2 SERVICE_STOPPED ok\r\n");
+    } else {
+        out_str("STEP2 SERVICE_STOP_UNSUPPORTED state="); out_dec(state);
+        out_str(" fallback=write-and-reboot\r\n");
     }
-    out_str("STEP2 SERVICE_STOPPED ok\r\n");
 
     /* 3. Write license to registry. */
     LONG rr = install_registry();
@@ -583,48 +581,57 @@ static u32 install_full_flow(void) {
         out_str("STEP4 SERVICE_START_TYPE_RESTORED="); out_dec(orig_start); out_str("\r\n");
     }
 
-    /* 5. Start the service to let the driver verify the license immediately. */
+    /* 5. Start the service to let the driver verify the license immediately.
+     *    If the driver does not support SCM stop (common for boot filter drivers),
+     *    it is still running with the old in-memory license; the new registry
+     *    license will be picked up on the next boot. */
     mem_zero(&st, sizeof(st));
-    int qok2 = QueryServiceStatus(svc, &st);
-    state = qok2 ? st.dwCurrentState : 0;
-    if (state != SERVICE_RUNNING) {
-        int sr = StartServiceA(svc, 0, NULL);
-        DWORD se = sr ? 0 : GetLastError();
-        if (!sr && se != ERROR_SERVICE_ALREADY_RUNNING) {
-            out_str("STEP5 SERVICE_START failed code="); out_dec(se); out_str("\r\n");
-        } else {
-            out_str("STEP5 SERVICE_START requested\r\n");
+    qok = QueryServiceStatus(svc, &st);
+    state = qok ? st.dwCurrentState : 0;
+    if (stop_ok) {
+        if (state != SERVICE_RUNNING) {
+            int sr = StartServiceA(svc, 0, NULL);
+            DWORD se = sr ? 0 : GetLastError();
+            if (!sr && se != ERROR_SERVICE_ALREADY_RUNNING) {
+                out_str("STEP5 SERVICE_START failed code="); out_dec(se); out_str("\r\n");
+            } else {
+                out_str("STEP5 SERVICE_START requested\r\n");
+            }
+            for (int i = 0; i < 40; i++) {
+                Sleep(500);
+                mem_zero(&st, sizeof(st));
+                if (!QueryServiceStatus(svc, &st)) break;
+                state = st.dwCurrentState;
+                if (state == SERVICE_RUNNING) break;
+            }
         }
-        for (int i = 0; i < 40; i++) {
-            Sleep(500);
-            mem_zero(&st, sizeof(st));
-            if (!QueryServiceStatus(svc, &st)) break;
-            state = st.dwCurrentState;
-            if (state == SERVICE_RUNNING) break;
-        }
+    } else {
+        out_str("STEP5 SKIP_START driver_was_not_stopped state="); out_dec(state);
+        out_str(" reboot_required=1\r\n");
     }
     out_str("SERVICE_FINAL_STATE="); out_dec(state); out_str("\r\n");
 
     /* 6. Query the registration result (Info value written by the driver after load). */
     u32 info = 0;
     int has_info = 0;
-    for (int i = 0; i < 12; i++) {
+    int polls = stop_ok ? 12 : 1;
+    for (int i = 0; i < polls; i++) {
         if (read_info_dword(&info)) {
             has_info = 1;
-            if (status_is_valid(info)) break;
+            if (stop_ok && status_is_valid(info)) break;
         }
-        Sleep(500);
+        if (i + 1 < polls) Sleep(500);
     }
     out_str("INFO_STATUS=");
     if (has_info) { out_str("0x"); out_hex32(info); } else out_str("<absent>");
     out_str(" EXPECTED=0x"); out_hex32(g_expected_status);
-    if (has_info && status_is_valid(info)) {
+    if (stop_ok && has_info && status_is_valid(info)) {
         out_str(" QUERY_RESULT=OK\r\n");
     } else {
         out_str(" QUERY_RESULT=PENDING_REBOOT\r\n");
     }
 
-    if (state == SERVICE_RUNNING && has_info && status_is_valid(info)) {
+    if (stop_ok && state == SERVICE_RUNNING && has_info && status_is_valid(info)) {
         out_str("INSTALL_SUCCESS: license is active now (driver RUNNING).\r\n");
     } else {
         out_str("INSTALL_WRITTEN: license was written; driver will apply it on next boot.\r\n");
