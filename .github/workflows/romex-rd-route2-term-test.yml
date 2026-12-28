@@ -125,7 +125,7 @@ jobs:
           Write-Host '===== STEP 2: clock restored, driver still holds expired state; run EXE re-register ====='
           $stillExp = Get-InfoHex
           Write-Host "BEFORE_REGEN_INFO=$stillExp"
-          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install --max-iter 50000000 2>&1
           $out | ForEach-Object { Write-Host $_ }
           Write-Host "EXPIRED_REGEN_EXIT=$LASTEXITCODE"
           if ($LASTEXITCODE -ne 0) { throw "RegGen exit $LASTEXITCODE" }
@@ -149,7 +149,7 @@ jobs:
           Write-Host "INVALID_INFO=$badInfo"
           $beforeBad = Invoke-Rxprd 'invalid-before-regen'
           if ($beforeBad -match 'subscription is activated') { throw 'invalid license still reported activated' }
-          $out2 = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out2 = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install --max-iter 50000000 2>&1
           $out2 | ForEach-Object { Write-Host $_ }
           Write-Host "INVALID_REGEN_EXIT=$LASTEXITCODE"
           if ($LASTEXITCODE -ne 0) { throw "RegGen exit $LASTEXITCODE" }
