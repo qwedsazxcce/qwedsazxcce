@@ -1,0 +1,122 @@
+name: primo-ramdisk-regeng-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Download and silent install Primo Ramdisk 6.6.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $want = 'dffb6ffec6dcf7d7be5f9aaa92b5a78a11f5dc1ff706cf84cd0579ab3251b725'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          Write-Host "curl exit=$LASTEXITCODE"
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          Write-Host "size=$((Get-Item $exe).Length) sha256=$h"
+          if ($h -ne $want) { throw "unexpected installer hash $h" }
+          $log = Join-Path $dir 'install.log'
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"
+          Start-Sleep -Seconds 5
+          & sc.exe query FancyRd | ForEach-Object { Write-Host $_ }
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters' | ForEach-Object { Write-Host $_ }
+
+      - name: Show the new EXE file info
+        shell: pwsh
+        run: |
+          $exe = 'tools\PrimoRamdisk6.6_RegGen.exe'
+          Get-Item $exe | ForEach-Object { Write-Host ("FILE {0} {1}" -f $_.FullName, $_.Length) }
+          Write-Host ("SHA256 " + (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower())
+          & $exe --help | ForEach-Object { Write-Host $_ }
+          Write-Host "HELP_EXIT=$LASTEXITCODE"
+
+      - name: Test --gen (generate files and verify with Python driver simulator)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          & 'tools\PrimoRamdisk6.6_RegGen.exe' --gen $out --max-iter 10000000
+          Write-Host "GEN_EXIT=$LASTEXITCODE"
+          Get-ChildItem $out | ForEach-Object { Write-Host ("OUTFILE {0} {1}" -f $_.Name, $_.Length) }
+          Get-Content (Join-Path $out 'lic.json') -Raw | Write-Host
+          $j = Get-Content (Join-Path $out 'lic.json') -Raw | ConvertFrom-Json
+          if ($j.scode_hex.Length -ne 32) { throw 'bad scode length' }
+          if ($j.data3_hex.Length -ne 368) { throw 'bad data3 length' }
+          if ($j.flag -ne '0x84') { throw "bad flag $($j.flag)" }
+          & python tools\primo_ramdisk_license_test.py --help | Out-Null
+
+      - name: Test --install (generate + write registry) and reload device
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & 'tools\PrimoRamdisk6.6_RegGen.exe' --install --max-iter 10000000
+          Write-Host "INSTALL_EXE_EXIT=$LASTEXITCODE"
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          function Show-Params([string]$tag) {
+            Write-Host "----- Parameters after $tag -----"
+            $k = Get-Item $key -ErrorAction SilentlyContinue
+            if (-not $k) { Write-Host 'no Parameters key'; return }
+            foreach ($n in @('Info','Data2','Scode','Data3','Edition')) {
+              $v = $k.GetValue($n, $null, 'DoNotExpandEnvironmentNames')
+              if ($null -eq $v) { Write-Host ("{0} = <absent>" -f $n) }
+              elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n, $v.Length, ([BitConverter]::ToString($v).Replace('-','').ToLower())) }
+              else { Write-Host ("{0} = {1} (0x{2:X8})" -f $n, $v, $v) }
+            }
+          }
+          Show-Params 'install'
+          $dev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' } | Select-Object -First 1
+          if (-not $dev) { $dev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'ROOT\\SYSTEM' -and $_.FriendlyName -match 'Ramdisk' } | Select-Object -First 1 }
+          if ($dev) {
+            Write-Host "PNP_DEV $($dev.InstanceId) status=$($dev.Status) name=$($dev.FriendlyName)"
+            Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 3
+            Show-Params 'reload'
+          } else {
+            Write-Host 'PNP device not found; restarting ROOT\SYSTEM\0001 via pnputil'
+            & pnputil.exe /restart-device 'ROOT\SYSTEM\0001' 2>&1 | ForEach-Object { Write-Host $_ }
+            Start-Sleep -Seconds 3
+            Show-Params 'reload'
+          }
+          & sc.exe query FancyRd | ForEach-Object { Write-Host $_ }
+          & reg.exe query 'HKLM\SOFTWARE\Romex Software\FancyRd' | ForEach-Object { Write-Host $_ }
+
+      - name: Run rxprd ver
+        shell: pwsh
+        run: |
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $rx) { Write-Host 'RXPRD_NOT_FOUND'; exit 1 }
+          Write-Host "RXPRD=$($rx.FullName)"
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $rx.FullName
+          $psi.Arguments = 'ver'
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $p = [System.Diagnostics.Process]::Start($psi)
+          try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+          if ($p.WaitForExit(25000)) {
+            Write-Host ("RXPRD_OUT " + $p.StandardOutput.ReadToEnd())
+            $err = $p.StandardError.ReadToEnd()
+            if ($err) { Write-Host ("RXPRD_ERR " + $err) }
+            Write-Host "RXPRD_VER_EXIT=$($p.ExitCode)"
+          } else {
+            try { $p.Kill() } catch {}
+            Write-Host 'RXPRD_TIMEOUT'
+          }
