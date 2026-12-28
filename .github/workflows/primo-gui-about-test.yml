@@ -56,7 +56,7 @@ jobs:
           $outDir = Join-Path $env:RUNNER_TEMP 'gui_cache'
           $dump = Join-Path $outDir 'gui_dump.txt'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_about_check.ps1 -ExePath 'C:\Program Files\PrimoCache\FancyCcV.exe' -ProcName FancyCcV -OutDir $outDir 2>&1 | Tee-Object -FilePath $dump
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_about_check.ps1 -ExePath 'C:\Program Files\PrimoCache\FancyCcV.exe' -ProcName FancyCcV -OutDir $outDir -ClickRels '815,59' 2>&1 | Tee-Object -FilePath $dump
           Write-Host "GUI_SCRIPT_EXIT=$LASTEXITCODE"
           Get-ChildItem $outDir | ForEach-Object { Write-Host ("ARTIFACT {0} {1}" -f $_.Name, $_.Length) }
           exit 0
@@ -111,7 +111,7 @@ jobs:
           $outDir = Join-Path $env:RUNNER_TEMP 'gui_rd'
           $dump = Join-Path $outDir 'gui_dump.txt'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_about_check.ps1 -ExePath 'C:\Program Files\Primo Ramdisk\FancyRd.exe' -ProcName FancyRd -OutDir $outDir 2>&1 | Tee-Object -FilePath $dump
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_about_check.ps1 -ExePath 'C:\Program Files\Primo Ramdisk\FancyRd.exe' -ProcName FancyRd -OutDir $outDir -ClickRels '711,59' 2>&1 | Tee-Object -FilePath $dump
           Write-Host "GUI_SCRIPT_EXIT=$LASTEXITCODE"
           Get-ChildItem $outDir | ForEach-Object { Write-Host ("ARTIFACT {0} {1}" -f $_.Name, $_.Length) }
           exit 0
