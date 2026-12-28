@@ -139,7 +139,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "license generator failed exit=$LASTEXITCODE" }
           Get-ChildItem $dir | ForEach-Object { Write-Host ("LICFILE {0} {1}" -f $_.Name, $_.Length) }
           $j = Get-Content (Join-Path $dir 'lic.json') -Raw | ConvertFrom-Json
-          Write-Host ("LICENSE_GEN mode={0} flag={1} scode={2} remaining_days={3} expected_status={4} iterations={5}" -f $j.mode,$j.flag,$j.scode_hex,$j.remaining_days,$j.expected_status,$j.iterations)
+          Write-Host ("LICENSE_GEN mode={0} flag={1} scode={2} allowed_days={3} remaining_days={4} expected_status={5} iterations={6}" -f $j.mode,$j.flag,$j.scode_hex,$j.allowed_days,$j.remaining_days,$j.expected_status,$j.iterations)
 
       - name: Apply license and reload FancyRd device
         continue-on-error: true
@@ -266,6 +266,112 @@ jobs:
             $rc = $LASTEXITCODE
             Write-Host ("CURL {0} -> exit={1} out={2}" -f $u, $rc, $r)
           }
+          exit 0
+
+      - name: Time travel tests (clock change, trial boundary and license expiry)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          $lic = Join-Path $env:RUNNER_TEMP 'lic'
+          function Show-Params([string]$tag) {
+            Write-Host "----- Parameters after $tag -----"
+            $k = Get-Item $key -ErrorAction SilentlyContinue
+            if (-not $k) { Write-Host 'no Parameters key'; return }
+            foreach ($n in @('Info','DataA','Data2','DataC','Scode','Data3','Edition')) {
+              $v = $k.GetValue($n, $null, 'DoNotExpandEnvironmentNames')
+              if ($null -eq $v) { Write-Host ("{0} = <absent>" -f $n) }
+              elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n, $v.Length, ([BitConverter]::ToString($v).Replace('-','').ToLower())) }
+              else { Write-Host ("{0} = {1} (0x{2:X8})" -f $n, $v, $v) }
+            }
+          }
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          function Invoke-RxprdVer([string]$tag) {
+            if (-not $rx) { Write-Host "RXPRD_NOT_FOUND tag=$tag"; return }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName
+            $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            if ($p.WaitForExit(25000)) {
+              $out = ($p.StandardOutput.ReadToEnd() -replace "`r?`n", ' | ').Trim()
+              $err = ($p.StandardError.ReadToEnd() -replace "`r?`n", ' | ').Trim()
+              Write-Host "RXPRD_VER[$tag] exit=$($p.ExitCode) out=$out err=$err"
+            } else {
+              try { $p.Kill() } catch {}
+              Write-Host "RXPRD_VER[$tag] TIMEOUT"
+            }
+          }
+          function Reload-FancyRd([string]$tag) {
+            $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+            foreach ($d in $devs) {
+              Write-Host "RELOAD $($d.InstanceId) [$tag]"
+              try { Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $_" }
+              Start-Sleep -Seconds 2
+              try { Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $_" }
+              Start-Sleep -Seconds 3
+            }
+            Show-Params $tag
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+            $devs2 = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' })
+            foreach ($d in $devs2) { Write-Host "PNP_STATE[$tag] $($d.InstanceId) status=$($d.Status) problem=$($d.Problem)" }
+          }
+          function Set-Clock([datetime]$t, [string]$tag) {
+            try { Set-Date -Date $t -ErrorAction Stop } catch { Write-Host "SET_DATE_ERR[$tag] $_" }
+            Start-Sleep -Milliseconds 500
+            Write-Host ("CLOCK[{0}] = {1}" -f $tag, (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))
+          }
+          function Write-LicenseFiles([string]$dir) {
+            $scode = [IO.File]::ReadAllBytes((Join-Path $dir 'scode.bin'))
+            $data3 = [IO.File]::ReadAllBytes((Join-Path $dir 'data3.bin'))
+            New-ItemProperty -Path $key -Name 'Scode' -PropertyType Binary -Value $scode -Force | Out-Null
+            New-ItemProperty -Path $key -Name 'Data3' -PropertyType Binary -Value $data3 -Force | Out-Null
+            Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+            Write-Host "LICENSE_WRITTEN dir=$dir scode=$([BitConverter]::ToString($scode).Replace('-','').ToLower()) data3=$($data3.Length)B"
+          }
+
+          $orig = Get-Date
+          Write-Host "CLOCK_ORIG=$($orig.ToString('yyyy-MM-dd HH:mm:ss'))"
+          & sc.exe stop w32time 2>&1 | Out-Null
+
+          try {
+            Write-Host '##### TEST 1: long-lived license, jump clock +40 days (past 30-day trial), reload driver #####'
+            Show-Params 't1-before'
+            Invoke-RxprdVer 't1-before'
+            Set-Clock $orig.AddDays(40) 't1-plus40d'
+            Show-Params 't1-after-clock-before-reload'
+            Reload-FancyRd 't1-after-reload'
+            Invoke-RxprdVer 't1-after-reload'
+            Set-Clock $orig 'restore-after-t1'
+
+            Write-Host '##### TEST 2: old 2050-expiry license, valid now, then jump clock to 2050-02-01 (past expiry) #####'
+            $scode2050 = [Convert]::FromHexString('58344042380da3913358c301838a0cef')
+            $data32050 = [Convert]::FromHexString('b80000006da706cbcee7ed44250f8607c4c2516b9877100f2946e9bf31c94caaa00c8dc1bf32e02b944cb981787247d4e988344825cd367ee285e633fbeb68f8480228748e2e93d45f589329668c4cc063bf0dda52c1964baaf3e4d02dcf7c65ed8957ab8934bbaf8aba415bd2e7d0b1c68e6a9999b36e51e12cfa68960a9ba898559aa637fcbef98a073f9bbd2498661bac6aa952ff90e3a4f951a0a840d7f1ca6f6bd843f10d4690db9dfbae5bea52a430e218745925ec')
+            New-ItemProperty -Path $key -Name 'Scode' -PropertyType Binary -Value $scode2050 -Force | Out-Null
+            New-ItemProperty -Path $key -Name 'Data3' -PropertyType Binary -Value $data32050 -Force | Out-Null
+            Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+            Reload-FancyRd 't2-now-reload'
+            Invoke-RxprdVer 't2-now'
+            Set-Clock ([datetime]'2050-02-01 12:00:00') 't2-2050-past-expiry'
+            Show-Params 't2-after-clock-before-reload'
+            Reload-FancyRd 't2-after-reload'
+            Invoke-RxprdVer 't2-after-reload'
+          } finally {
+            Set-Clock $orig 'finally-restore-orig'
+            Start-Service w32time -ErrorAction SilentlyContinue
+          }
+
+          Write-Host '##### Restore baseline long-lived license and confirm final state #####'
+          Write-LicenseFiles $lic
+          Reload-FancyRd 'final-baseline-reload'
+          Invoke-RxprdVer 'final-baseline'
+          Write-Host "CLOCK_FINAL=$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
           exit 0
 
       - name: Final summary
