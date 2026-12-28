@@ -1,0 +1,78 @@
+name: romex-rerun-fallback-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cache-rerun:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install activate then rerun EXE while running
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -PassThru
+          Start-Sleep -Seconds 25
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 3
+          Write-Host '=== FIRST RUN ==='
+          & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --install 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "FIRST_EXIT=$LASTEXITCODE"
+          & sc.exe query FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host '=== SECOND RUN WHILE RUNNING ==='
+          & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --install 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "SECOND_EXIT=$LASTEXITCODE"
+          Write-Host '=== FINAL STATE ==='
+          & sc.exe qc FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          $k = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' -ErrorAction SilentlyContinue
+          if ($k -and $null -ne $k.Info) { Write-Host ("FINAL_INFO=0x{0:x8}" -f [int64]([uint32]$k.Info)) }
+          exit 0
+
+  ramdisk-rerun:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install activate then rerun EXE while running
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
+          Start-Sleep -Seconds 5
+          Write-Host '=== FIRST RUN ==='
+          & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "FIRST_EXIT=$LASTEXITCODE"
+          $dev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' } | Select-Object -First 1
+          if ($dev) {
+            try { Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+            Start-Sleep -Seconds 2
+            try { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+            Start-Sleep -Seconds 3
+          }
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          $k = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters' -ErrorAction SilentlyContinue
+          if ($k -and $null -ne $k.Info) { Write-Host ("BEFORE_SECOND_INFO=0x{0:x8}" -f [int64]([uint32]$k.Info)) }
+          Write-Host '=== SECOND RUN WHILE RUNNING ==='
+          & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "SECOND_EXIT=$LASTEXITCODE"
+          Write-Host '=== FINAL STATE ==='
+          & sc.exe qc FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          $k = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters' -ErrorAction SilentlyContinue
+          if ($k -and $null -ne $k.Info) { Write-Host ("FINAL_INFO=0x{0:x8}" -f [int64]([uint32]$k.Info)) }
+          exit 0
