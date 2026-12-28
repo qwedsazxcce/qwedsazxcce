@@ -41,6 +41,7 @@ __declspec(dllimport) DWORD __stdcall GetCurrentThreadId(void);
 __declspec(dllimport) HANDLE __stdcall CreateFileA(const char *name, DWORD access, DWORD share,
                                                   void *sec, DWORD disp, DWORD flags, HANDLE tmpl);
 __declspec(dllimport) int __stdcall CloseHandle(HANDLE h);
+__declspec(dllimport) int __stdcall CreateDirectoryA(const char *path, void *sec);
 __declspec(dllimport) u8 __stdcall SystemFunction036(void *buf, u32 len);
 __declspec(dllimport) LONG __stdcall RegCreateKeyExA(HKEY key, const char *sub, DWORD rsv,
                                                      char *cls, DWORD opt, DWORD sam, void *sec,
@@ -342,6 +343,8 @@ static int write_file_join(const char *dir, const char *name, const u8 *data, u3
     u32 n = 0;
     while (dir[n] && n < 460) { path[n] = dir[n]; n++; }
     if (n == 0) { path[n++] = '.'; }
+    path[n] = 0;
+    CreateDirectoryA(path, NULL);
     if (path[n - 1] != '\\' && path[n - 1] != '/') path[n++] = '\\';
     u32 i = 0;
     while (name[i] && n < sizeof(path) - 1) path[n++] = name[i++];
