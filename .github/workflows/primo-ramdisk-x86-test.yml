@@ -1,0 +1,221 @@
+name: primo-ramdisk-6.6-x86-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Download and silent install Primo Ramdisk 6.6.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $want = 'dffb6ffec6dcf7d7be5f9aaa92b5a78a11f5dc1ff706cf84cd0579ab3251b725'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          Write-Host "curl exit=$LASTEXITCODE"
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          Write-Host "size=$((Get-Item $exe).Length) sha256=$h"
+          if ($h -ne $want) { throw "unexpected installer hash $h" }
+          $log = Join-Path $dir 'install.log'
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"
+          Start-Sleep -Seconds 5
+          & sc.exe query FancyRd | ForEach-Object { Write-Host $_ }
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters' | ForEach-Object { Write-Host $_ }
+          exit 0
+
+      - name: Check new EXE PE headers and imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'tools\PrimoRamdisk6.6_RegGen_x86.exe'
+          Get-Item $exe | ForEach-Object { Write-Host ("FILE {0} {1}" -f $_.FullName,$_.Length) }
+          Write-Host ("SHA256 " + (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower())
+          python -m pip install --quiet pefile
+          python -c "import pefile; pe=pefile.PE(r'$exe'); o=pe.OPTIONAL_HEADER; print('PE machine=0x%x subsystem=%d ver=%d.%d osver=%d.%d dllchars=0x%x' % (pe.FILE_HEADER.Machine,o.Subsystem,o.MajorSubsystemVersion,o.MinorSubsystemVersion,o.MajorOperatingSystemVersion,o.MinorOperatingSystemVersion,o.DllCharacteristics)); [print('IMPORT',e.dll.decode(),sorted(i.name.decode() for i in e.imports if i.name)) for e in pe.DIRECTORY_ENTRY_IMPORT]"
+          & $exe --help | ForEach-Object { Write-Host $_ }
+          Write-Host "HELP_EXIT=$LASTEXITCODE"
+          exit 0
+
+      - name: Test --gen output with Python verifier
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gen = Join-Path $env:RUNNER_TEMP 'gen'
+          New-Item -ItemType Directory -Force -Path $gen | Out-Null
+          & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --gen $gen --max-iter 10000000
+          Write-Host "GEN_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen --gen exit $LASTEXITCODE" }
+          Get-ChildItem $gen | ForEach-Object { Write-Host ("GENFILE {0} {1}" -f $_.Name,$_.Length) }
+          Get-Content (Join-Path $gen 'lic.txt') -Raw | ForEach-Object { Write-Host $_ }
+          python tools\verify_ramdisk_license.py $gen
+          Write-Host "VERIFY_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw 'verify_ramdisk_license failed' }
+          exit 0
+
+      - name: Install license with new x86 EXE, reload FancyRd and verify rxprd
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          function Show-Params([string]$tag) {
+            Write-Host "----- Parameters after $tag -----"
+            $k = Get-Item $key -ErrorAction SilentlyContinue
+            if (-not $k) { Write-Host 'no Parameters key'; return }
+            foreach ($n in @('Info','Data2','Scode','Data3')) {
+              $v = $k.GetValue($n, $null, 'DoNotExpandEnvironmentNames')
+              if ($null -eq $v) { Write-Host ("{0} = <absent>" -f $n) }
+              elseif ($v -is [byte[]]) { Write-Host ("{0} ({1}B) = {2}" -f $n, $v.Length, ([BitConverter]::ToString($v).Replace('-','').ToLower())) }
+              else { Write-Host ("{0} = {1} (0x{2:X8})" -f $n, $v, $v) }
+            }
+          }
+          function Get-InfoValue {
+            $k = Get-ItemProperty $key
+            $iv = [int64]$k.Info
+            if ($iv -lt 0) { $iv += 4294967296 }
+            return $iv
+          }
+          function Reload-FancyRd([string]$tag) {
+            $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+            foreach ($d in $devs) {
+              Write-Host "RELOAD $($d.InstanceId) [$tag]"
+              try { Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $_" }
+              Start-Sleep -Seconds 2
+              try { Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $_" }
+              Start-Sleep -Seconds 3
+            }
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+            Show-Params $tag
+          }
+          function Invoke-RxprdVer {
+            $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $rx) { throw 'rxprd.exe not found' }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName
+            $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd()
+            $p.WaitForExit(25000) | Out-Null
+            Write-Host ("RXPRD_OUT`n" + $so)
+            if ($se) { Write-Host ("RXPRD_ERR`n" + $se) }
+            Write-Host "RXPRD_VER_EXIT=$($p.ExitCode)"
+            return $so
+          }
+
+          Show-Params 'before-install'
+          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "REGENG_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen --install exit $LASTEXITCODE" }
+          $text = ($out | Out-String)
+          $m = [regex]::Match($text, 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m.Success) { throw 'cannot parse expected status' }
+          $expected = $m.Groups[1].Value
+          Write-Host "EXPECTED_STATUS=$expected"
+          Show-Params 'after-install'
+          Reload-FancyRd 'after-install-reload'
+          $iv = Get-InfoValue
+          $hex = '0x{0:x8}' -f $iv
+          Write-Host "INFO_STATUS=$hex expected=$expected"
+          if ($hex -ne $expected) { throw "Info status mismatch: got $hex want $expected" }
+          $k = Get-ItemProperty $key
+          if ($null -ne $k.Data3) { throw 'Data3 was not consumed by driver' }
+          $so = Invoke-RxprdVer
+          if ($so -notmatch 'subscription is activated' -or $so -notmatch 'Valid until') { throw 'rxprd ver did not report activated subscription' }
+          exit 0
+
+      - name: Real clock expiry test and restore
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          function Get-InfoValue {
+            $k = Get-ItemProperty $key
+            $iv = [int64]$k.Info
+            if ($iv -lt 0) { $iv += 4294967296 }
+            return $iv
+          }
+          function Reload-FancyRd([string]$tag) {
+            $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' })
+            foreach ($d in $devs) {
+              Write-Host "RELOAD $($d.InstanceId) [$tag]"
+              try { Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $_" }
+              Start-Sleep -Seconds 2
+              try { Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $_" }
+              Start-Sleep -Seconds 3
+            }
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          }
+          function Invoke-RxprdVer {
+            $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $rx) { throw 'rxprd.exe not found' }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName
+            $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd()
+            $p.WaitForExit(25000) | Out-Null
+            Write-Host ("RXPRD_OUT`n" + $so)
+            if ($se) { Write-Host ("RXPRD_ERR`n" + $se) }
+            Write-Host "RXPRD_VER_EXIT=$($p.ExitCode)"
+            return $so
+          }
+
+          $orig = Get-Date
+          Write-Host "ORIG_TIME=$($orig.ToString('o'))"
+          & sc.exe stop w32time 2>&1 | Out-Null
+          $moved = $false
+          try {
+            Set-Date -Date $orig.AddYears(200) -ErrorAction Stop
+            $moved = $true
+            Write-Host "NEW_TIME=$((Get-Date).ToString('o'))"
+            Reload-FancyRd 'clock-plus200y'
+            $iv = Get-InfoValue
+            Write-Host ("EXPIRED_INFO=0x{0:x8}" -f $iv)
+            $so = Invoke-RxprdVer
+            if ($so -match 'subscription is activated') { throw 'still activated after +200 years' }
+            if ($iv -ne 0x50000000) { throw ("unexpected expired Info=0x{0:x8}" -f $iv) }
+            Write-Host 'CLOCK_EXPIRY_OK status=0x50000000'
+          } finally {
+            if ($moved) {
+              try { Set-Date -Date $orig -ErrorAction Stop; Write-Host "RESTORED_TIME=$((Get-Date).ToString('o'))" } catch { Write-Host "RESTORE_TIME_ERROR: $($_.Exception.Message)" }
+            }
+            Start-Service w32time -ErrorAction SilentlyContinue
+          }
+          Write-Host '--- re-install fresh license after restoring clock ---'
+          & sc.exe stop w32time 2>&1 | Out-Null
+          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "REINSTALL_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen --install after restore exit $LASTEXITCODE" }
+          $text = ($out | Out-String)
+          $m = [regex]::Match($text, 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m.Success) { throw 'cannot parse expected status after restore' }
+          $expected = $m.Groups[1].Value
+          Reload-FancyRd 'restored-reload'
+          $iv = Get-InfoValue
+          $hex = '0x{0:x8}' -f $iv
+          Write-Host "RESTORED_INFO=$hex expected=$expected"
+          if ($hex -ne $expected) { throw "restored Info mismatch: got $hex want $expected" }
+          $so = Invoke-RxprdVer
+          if ($so -notmatch 'subscription is activated') { throw 'not activated after restoring clock' }
+          Start-Service w32time -ErrorAction SilentlyContinue
+          Write-Host 'CLOCK_RESTORE_OK'
+          exit 0
