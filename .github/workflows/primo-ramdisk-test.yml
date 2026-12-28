@@ -350,7 +350,7 @@ jobs:
             Invoke-RxprdVer 't1-after-reload'
             Set-Clock $orig 'restore-after-t1'
 
-            Write-Host '##### TEST 2: old 2050-expiry license, valid now, then jump clock to 2050-02-01 (past expiry) #####'
+            Write-Host '##### TEST 2: old 2050-expiry license, valid now, then jump clock to 2050-06-01 (past expiry) #####'
             $scode2050 = [Convert]::FromHexString('58344042380da3913358c301838a0cef')
             $data32050 = [Convert]::FromHexString('b80000006da706cbcee7ed44250f8607c4c2516b9877100f2946e9bf31c94caaa00c8dc1bf32e02b944cb981787247d4e988344825cd367ee285e633fbeb68f8480228748e2e93d45f589329668c4cc063bf0dda52c1964baaf3e4d02dcf7c65ed8957ab8934bbaf8aba415bd2e7d0b1c68e6a9999b36e51e12cfa68960a9ba898559aa637fcbef98a073f9bbd2498661bac6aa952ff90e3a4f951a0a840d7f1ca6f6bd843f10d4690db9dfbae5bea52a430e218745925ec')
             New-ItemProperty -Path $key -Name 'Scode' -PropertyType Binary -Value $scode2050 -Force | Out-Null
@@ -358,7 +358,7 @@ jobs:
             Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
             Reload-FancyRd 't2-now-reload'
             Invoke-RxprdVer 't2-now'
-            Set-Clock ([datetime]'2050-02-01 12:00:00') 't2-2050-past-expiry'
+            Set-Clock ([datetime]'2050-06-01 12:00:00') 't2-2050-past-expiry'
             Show-Params 't2-after-clock-before-reload'
             Reload-FancyRd 't2-after-reload'
             Invoke-RxprdVer 't2-after-reload'
