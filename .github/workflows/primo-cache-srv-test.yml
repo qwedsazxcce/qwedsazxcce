@@ -89,8 +89,9 @@ jobs:
           & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
           $k = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
           $info = $k.Info
-          $u = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$info), 0)
-          $hex = '0x{0:x8}' -f $u
+          $iv = [int64]$info
+          if ($iv -lt 0) { $iv += 4294967296 }
+          $hex = '0x{0:x8}' -f $iv
           Write-Host "INFO_STATUS=$hex expected=$expected"
           if ($hex -ne $expected) { throw "Info status mismatch: got $hex want $expected" }
           Write-Host "Data2=$([BitConverter]::ToString($k.Data2).Replace('-','').ToLower())"
@@ -121,8 +122,9 @@ jobs:
           Start-Sleep -Seconds 8
           & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
           $k = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
-          $u = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$k.Info), 0)
-          Write-Host ("INFO_AFTER_RELOAD=0x{0:x8}" -f $u)
+          $iv = [int64]$k.Info
+          if ($iv -lt 0) { $iv += 4294967296 }
+          Write-Host ("INFO_AFTER_RELOAD=0x{0:x8}" -f $iv)
           $so = & 'C:\Program Files\PrimoCache\rxpcc.exe' ver 2>&1 | Out-String
           Write-Host ("RXPCC_AFTER_RELOAD`n" + $so)
           if ($so -notmatch 'subscription is activated') { throw 'not activated after reload' }
