@@ -1,0 +1,82 @@
+name: romex-rd-route2-invalid-fresh
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rd-invalid-fresh:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Primo Ramdisk and seed invalid license before first reload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"; Start-Sleep -Seconds 4
+          $dev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' } | Select-Object -First 1
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          function Reload-FancyRd([string]$tag) {
+            Write-Host "RELOAD [$tag]"
+            try { Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $($_.Exception.Message)" }
+            Start-Sleep -Seconds 2
+            try { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $($_.Exception.Message)" }
+            Start-Sleep -Seconds 3
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          }
+          function Get-InfoHex {
+            $k = Get-ItemProperty $key
+            if ($null -eq $k.Info) { return '<absent>' }
+            $iv = [int64]$k.Info; if ($iv -lt 0) { $iv += 4294967296 }
+            return ('0x{0:x8}' -f $iv)
+          }
+          function Invoke-Rxprd([string]$tag) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName; $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $rp = [System.Diagnostics.Process]::Start($psi)
+            try { $rp.StandardInput.WriteLine('Y'); $rp.StandardInput.WriteLine('Y'); $rp.StandardInput.Close() } catch {}
+            $so = $rp.StandardOutput.ReadToEnd(); $se = $rp.StandardError.ReadToEnd(); $rp.WaitForExit(20000) | Out-Null
+            Write-Host ("RXPRD[$tag] EXIT=$($rp.ExitCode) OUT=" + (($so -replace "`r?`n", ' | ').Trim()) + " ERR=" + (($se -replace "`r?`n", ' | ').Trim()))
+            return $so
+          }
+          New-Item -Path $key -Force | Out-Null
+          foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          New-ItemProperty -Path $key -Name 'Scode' -Value ([byte[]]::new(16) | ForEach-Object { [byte]0xFF }) -PropertyType Binary -Force | Out-Null
+          $d = [byte[]]::new(184); for ($i=0; $i -lt 184; $i++) { $d[$i] = 0xFF }
+          New-ItemProperty -Path $key -Name 'Data3' -Value $d -PropertyType Binary -Force | Out-Null
+          Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+          $rk = 'HKLM:\SOFTWARE\Romex Software\FancyRd'; New-Item -Path $rk -Force | Out-Null; New-ItemProperty -Path $rk -Name 'Edition' -Value 6 -PropertyType DWord -Force | Out-Null
+          Write-Host 'INVALID_SEEDED'
+          Reload-FancyRd 'seed-invalid'
+          Start-Sleep -Seconds 2
+          Write-Host "INVALID_INFO=$(Get-InfoHex)"
+          $before = Invoke-Rxprd 'invalid-before'
+          if ($before -match 'subscription is activated') { throw 'invalid license reported activated on fresh load' }
+          Write-Host 'INVALID_STATE_CONFIRMED'
+
+          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install --max-iter 50000000 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "REGEN_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen exit $LASTEXITCODE" }
+          $m = [regex]::Match(($out | Out-String), 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m.Success) { throw 'cannot parse expected after invalid' }
+          $expected = $m.Groups[1].Value
+          Reload-FancyRd 'after-invalid-regen'
+          Start-Sleep -Seconds 2
+          $after = Get-InfoHex
+          Write-Host "INVALID_REREGISTER_INFO=$after EXPECTED=$expected"
+          $rxout = Invoke-Rxprd 'after-invalid-regen'
+          if ($after -ne $expected) { throw "invalid re-register Info mismatch: got $after want $expected" }
+          if ($rxout -notmatch 'subscription is activated' -or $rxout -notmatch 'Valid until') { throw 'invalid re-register not activated' }
+          Write-Host 'RAMDISK_INVALID_FRESH_REREGISTER_OK'
+          exit 0
