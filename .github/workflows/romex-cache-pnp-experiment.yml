@@ -1,0 +1,111 @@
+name: romex-cache-pnp-experiment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cache-pnp:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Install and activate PrimoCache Server
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          Write-Host "size=$((Get-Item $exe).Length)"
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -PassThru
+          Start-Sleep -Seconds 25
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "KILL_SETUP_GUI $($_.Id)"; try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 3
+          & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --install 2>&1 | ForEach-Object { Write-Host $_ }
+          Write-Host "INSTALL_EXE_EXIT=$LASTEXITCODE"
+          Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY|PRIMO|ROOT\\SYSTEM' -or $_.FriendlyName -match 'Primo|Fancy' } | ForEach-Object { Write-Host "PNP_DEV $($_.InstanceId) class=$($_.Class) status=$($_.Status) problem=$($_.Problem) name=$($_.FriendlyName)" }
+          exit 0
+
+      - name: Test FancyCcV stop-dependents and PnP unload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $svc = 'FancyCcV'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          function Show-State([string]$tag) {
+            Write-Host "=== STATE: $tag ==="
+            & sc.exe qc $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            & sc.exe query $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            & sc.exe queryex $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            & sc.exe enumdepend $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY|PRIMO|ROOT\\SYSTEM' -or $_.FriendlyName -match 'Primo|Fancy' } | ForEach-Object { Write-Host "PNP $($_.InstanceId) status=$($_.Status) problem=$($_.Problem) name=$($_.FriendlyName)" }
+          }
+          function Invoke-Rxpcc([string]$tag) {
+            $rx = 'C:\Program Files\PrimoCache\rxpcc.exe'
+            if (-not (Test-Path $rx)) { Write-Host 'RXPCC_NOT_FOUND'; return }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx; $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd(); $p.WaitForExit(15000) | Out-Null
+            Write-Host ("RXPCC[$tag] EXIT=$($p.ExitCode) OUT=" + (($so -replace "`r?`n", ' | ').Trim()) + " ERR=" + (($se -replace "`r?`n", ' | ').Trim()))
+          }
+          Show-State 'baseline'
+          Invoke-Rxpcc 'baseline'
+          $devs = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY|PRIMO|ROOT\\SYSTEM' -or $_.FriendlyName -match 'Primo|Fancy' })
+          $dev = $devs | Where-Object { $_.FriendlyName -match 'Cache|Primo|Fancy' } | Select-Object -First 1
+          if (-not $dev) { $dev = $devs | Select-Object -First 1 }
+          $origStart = [int]([regex]::Match((& sc.exe qc $svc | Out-String), 'START_TYPE\s*:\s*(\d+)').Groups[1].Value)
+          Write-Host "ORIG_START_TYPE=$origStart"
+
+          try {
+            Write-Host '--- disable service ---'
+            & sc.exe config $svc 'start=' 'disabled' 2>&1 | ForEach-Object { Write-Host $_ }
+            Write-Host '--- sc stop running FancyCcV with error text ---'
+            & sc.exe stop $svc 2>&1 | ForEach-Object { Write-Host $_ }
+            Write-Host "SC_STOP_EXIT=$LASTEXITCODE"
+            Start-Sleep -Seconds 2
+            Show-State 'after-sc-stop-attempt'
+
+            if ($dev) {
+              Write-Host "--- PnP disable $($dev.InstanceId) ($($dev.FriendlyName)) ---"
+              try { Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop; Write-Host 'PNP_DISABLE_OK' } catch { Write-Host "PNP_DISABLE_ERR $($_.Exception.Message)" }
+              Start-Sleep -Seconds 3
+              Show-State 'after-pnp-disable'
+              Invoke-Rxpcc 'after-pnp-disable'
+
+              Write-Host '--- PnP enable while service disabled ---'
+              try { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop; Write-Host 'PNP_ENABLE_CMD_OK' } catch { Write-Host "PNP_ENABLE_ERR $($_.Exception.Message)" }
+              Start-Sleep -Seconds 3
+              Show-State 'after-pnp-enable-while-disabled'
+              Invoke-Rxpcc 'after-pnp-enable-while-disabled'
+            } else {
+              Write-Host 'NO_PNP_DEVICE_FOR_CACHE'
+            }
+          } finally {
+            Write-Host '--- finally restore service start type and PnP device ---'
+            & sc.exe config $svc 'start=' 'boot' 2>&1 | ForEach-Object { Write-Host $_ }
+            Start-Sleep -Seconds 1
+            if ($dev) {
+              try { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+              Start-Sleep -Seconds 2
+              & pnputil.exe /restart-device $dev.InstanceId 2>&1 | ForEach-Object { Write-Host $_ }
+              Start-Sleep -Seconds 3
+            }
+            Show-State 'after-finally-restore'
+            Invoke-Rxpcc 'after-finally-restore'
+            $k = Get-ItemProperty $key -ErrorAction SilentlyContinue
+            if ($k -and $null -ne $k.Info) { Write-Host ("FINAL_INFO=0x{0:x8}" -f [int64]([uint32]$k.Info)) }
+          }
+          exit 0
