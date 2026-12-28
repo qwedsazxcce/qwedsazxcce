@@ -1,12 +1,20 @@
 /* PrimoCache Server 4.4.1 (rxfcv.sys) license generator / installer
  * Lab / interoperability study tool. 32-bit, Windows XP compatible build.
  *
- * Freestanding Win32 program (no CRT): imports only kernel32.dll and advapi32.dll.
- * Build (zig):
- *   zig cc -target x86-windows-gnu -nostdlib -O2 -s \
- *       -Wl,/entry:entry -Wl,/subsystem:console,5.01 \
+ * Freestanding Win32 program (no CRT): imports only kernel32.dll, advapi32.dll,
+ * shell32.dll.
+ * Build (zig 0.17.1):
+ *   zig cc -target x86-windows-gnu -mcpu=pentium -nostdlib -ffreestanding \
+ *       -fno-builtin -fno-stack-protector -O2 -s \
+ *       -Wl,--entry=entry -Wl,--subsystem=console \
  *       -o PrimoCache_Srv_4.4.1_RegGen.exe PrimoCache_Srv_4.4.1_RegGen.c \
- *       -lkernel32 -ladvapi32
+ *       -lkernel32 -ladvapi32 -lshell32
+ * Then patch the PE optional header: OS/Subsystem version to 5.1,
+ * DllCharacteristics to 0.
+ *
+ * Interaction: self-elevation via ShellExecuteEx runas, banner, key-to-continue,
+ * live search heartbeat, 10s countdown exit, log mirror written next to the EXE.
+ * In non-interactive pipes the waits and countdown are skipped automatically.
  *
  * Algorithm (from rxfcv.sys 4.4.1 Server static analysis):
  *   Data3 = encode(raw 184 bytes)
@@ -66,6 +74,68 @@ __declspec(dllimport) int __stdcall ControlService(void *svc, DWORD ctrl, void *
 __declspec(dllimport) int __stdcall StartServiceA(void *svc, DWORD argc, const char **argv);
 __declspec(dllimport) void __stdcall Sleep(DWORD ms);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
+/* --- interactive / elevation helpers (XP-safe APIs) --- */
+__declspec(dllimport) DWORD __stdcall GetCurrentDirectoryA(DWORD n, char *buf);
+__declspec(dllimport) DWORD __stdcall GetModuleFileNameA(void *mod, char *buf, DWORD n);
+__declspec(dllimport) int __stdcall GetConsoleMode(HANDLE h, DWORD *mode);
+__declspec(dllimport) int __stdcall ReadConsoleInputA(HANDLE h, void *buf, DWORD n, DWORD *read);
+__declspec(dllimport) int __stdcall PeekConsoleInputA(HANDLE h, void *buf, DWORD n, DWORD *read);
+__declspec(dllimport) int __stdcall FlushConsoleInputBuffer(HANDLE h);
+__declspec(dllimport) DWORD __stdcall WaitForSingleObject(HANDLE h, DWORD ms);
+__declspec(dllimport) void __stdcall FileTimeToSystemTime(const void *ft, void *st);
+__declspec(dllimport) int __stdcall IsUserAnAdmin(void);
+__declspec(dllimport) int __stdcall ShellExecuteExA(void *info);
+__declspec(dllimport) HANDLE __stdcall CreateMutexA(void *sec, int owned, const char *name);
+
+#define WAIT_TIMEOUT 258u
+#define SW_SHOWNORMAL 1
+#define SEE_MASK_NOCLOSEPROCESS 0x40u
+#define ERROR_ALREADY_EXISTS 183u
+#define MUTEX_NAME "PrimoPc44_RegGen_SingleInstance"
+#define KEY_EVENT 1u
+#define VK_SHIFT 0x10u
+#define VK_CONTROL 0x11u
+#define VK_MENU 0x12u
+#define VK_LSHIFT 0xA0u
+#define VK_RSHIFT 0xA1u
+#define VK_LCONTROL 0xA2u
+#define VK_RCONTROL 0xA3u
+#define VK_LMENU 0xA4u
+#define VK_RMENU 0xA5u
+
+typedef struct {
+    u16 EventType;
+    u16 Reserved;
+    u32 bKeyDown;
+    u16 wRepeatCount;
+    u16 wVirtualKeyCode;
+    u16 wVirtualScanCode;
+    u16 uCharLo;
+    u16 uCharHi;
+    u32 dwControlKeyState;
+} INPUT_RECORD;
+
+typedef struct {
+    DWORD cbSize;
+    DWORD fMask;
+    void *hwnd;
+    const char *lpVerb;
+    const char *lpFile;
+    const char *lpParameters;
+    const char *lpDirectory;
+    int nShow;
+    void *hInstApp;
+    void *lpIDList;
+    const char *lpClass;
+    void *lpShellExecInfo;
+    DWORD dwHotKey;
+    void *hIcon;
+    void *hProcess;
+} SHELLEXECUTEINFOA;
+
+typedef struct {
+    u16 wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+} SYSTEMTIME_LOCAL;
 
 #define HKEY_LOCAL_MACHINE ((HKEY)0x80000002u)
 #define REG_BINARY 3
@@ -120,6 +190,20 @@ typedef struct {
 static char g_out[8192];
 static u32 g_outlen;
 
+/* full-run log mirror, dumped to a file on exit so errors remain copyable */
+static char g_log[65536];
+static u32 g_loglen;
+static int g_interactive;   /* stdin/stdout attached to a real console */
+static int g_is_admin;
+static int g_elevated;     /* internal: already relaunched by self */
+
+static void log_append(const char *s) {
+    while (*s) {
+        if (g_loglen < sizeof(g_log) - 1) g_log[g_loglen++] = *s++;
+        else break;
+    }
+}
+
 static void out_reset(void) { g_outlen = 0; }
 static void out_ch(char c) { if (g_outlen < sizeof(g_out)) g_out[g_outlen++] = c; }
 static void out_str(const char *s) { while (*s) out_ch(*s++); }
@@ -141,7 +225,10 @@ static void out_dec(u32 v) {
 static void out_flush(void) {
     DWORD w = 0;
     HANDLE h = GetStdHandle((DWORD)-11); /* STD_OUTPUT_HANDLE */
-    if (g_outlen) WriteFile(h, g_out, g_outlen, &w, NULL);
+    if (g_outlen) {
+        log_append(g_out);
+        WriteFile(h, g_out, g_outlen, &w, NULL);
+    }
     out_reset();
 }
 
@@ -351,6 +438,9 @@ static int generate_license(void) {
     now = (u64)rd32(ft) | ((u64)rd32(ft + 4) << 32);
 
     for (u32 it = 1; it <= 50000000u; it++) {
+        if ((it % 250000u) == 0) {
+            out_str("SEARCHING iterations="); out_dec(it); out_str("\r\n"); out_flush();
+        }
         random_bytes(seed, 128);
         seed[127] &= 7;
         pow17(cand, seed);
@@ -512,7 +602,8 @@ static u32 install_full_flow(void) {
                              SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
     if (!svc) {
         out_str("ERROR: OpenService "); out_str(SERVICE_NAME); out_str(" failed, code=");
-        out_dec(GetLastError()); out_str(" (is PrimoCache Server installed?)\r\n");
+        out_dec(GetLastError());
+        out_str(" (service does not exist: install the official PrimoCache Server 4.4.1 setup first, then run this tool again)\r\n");
         out_flush(); CloseServiceHandle(scm); return 4;
     }
 
@@ -643,6 +734,164 @@ static u32 install_full_flow(void) {
     return 0;
 }
 
+/* ---------- interaction / elevation layer ---------- */
+static void detect_context(void) {
+    DWORD mode = 0;
+    HANDLE in = GetStdHandle((DWORD)-10);
+    HANDLE out = GetStdHandle((DWORD)-11);
+    g_interactive = (in && in != (HANDLE)-1 && GetConsoleMode(in, &mode))
+                  && (out && out != (HANDLE)-1 && GetConsoleMode(out, &mode));
+    g_is_admin = IsUserAnAdmin() != 0;
+}
+
+static void banner(const char *title, const char *steps) {
+    out_str("========================================\r\n");
+    out_str(title); out_str("\r\n");
+    out_str("========================================\r\n");
+    out_str(steps);
+    out_flush();
+}
+
+static int is_modifier_key(u16 vk) {
+    return vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU ||
+           vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL ||
+           vk == VK_RCONTROL || vk == VK_LMENU || vk == VK_RMENU;
+}
+
+static void wait_key(const char *prompt) {
+    if (!g_interactive) return;
+    out_str(prompt); out_flush();
+    INPUT_RECORD ir; DWORD rd = 0;
+    HANDLE in = GetStdHandle((DWORD)-10);
+    while (ReadConsoleInputA(in, &ir, 1, &rd)) {
+        if (ir.EventType == KEY_EVENT && ir.bKeyDown && !is_modifier_key(ir.wVirtualKeyCode))
+            break;
+    }
+}
+
+static void countdown_exit(u32 seconds) {
+    if (!g_interactive) return;
+    HANDLE in = GetStdHandle((DWORD)-10);
+    FlushConsoleInputBuffer(in);   /* drop key-up / mouse leftovers so the countdown really shows */
+    for (u32 i = seconds; i > 0; i--) {
+        out_str("Will exit in "); out_dec(i);
+        out_str(" second(s). Press any key to exit now...\r\n"); out_flush();
+        if (WaitForSingleObject(in, 1000) != WAIT_TIMEOUT) {
+            INPUT_RECORD ir; DWORD rd = 0;
+            while (PeekConsoleInputA(in, &ir, 1, &rd) && rd) {
+                ReadConsoleInputA(in, &ir, 1, &rd);
+                if (ir.EventType == KEY_EVENT && ir.bKeyDown && !is_modifier_key(ir.wVirtualKeyCode))
+                    return;   /* real key press: exit now; mouse events are ignored */
+            }
+        }
+    }
+}
+
+/* success waits 10s, failure/error holds 30s so the message can be read or copied */
+static void finish_pause(u32 rc) {
+    countdown_exit(rc == 0 ? 10u : 30u);
+}
+
+/* Single-instance guard. Called only by the process that will actually do the
+ * work (after self-elevation), never by the pre-elevation launcher: the
+ * launcher exits only after the elevated copy is created, so checking the
+ * mutex before elevation would make the elevated child trip over its parent. */
+static void check_single_instance(void) {
+    HANDLE h = CreateMutexA(NULL, 0, MUTEX_NAME);
+    if (h && GetLastError() == ERROR_ALREADY_EXISTS) {
+        detect_context();
+        out_str("Another instance of this registration tool is already running.\r\n");
+        out_str("This window will exit.\r\n");
+        out_flush();
+        finish_pause(5);
+        ExitProcess(5);
+    }
+}
+
+static void u16_4(char *dst, u32 *p, u16 v) {
+    char t[5]; int n = 0;
+    if (!v) t[n++] = '0';
+    while (v) { t[n++] = (char)('0' + v % 10); v /= 10; }
+    while (n < 4) t[n++] = '0';
+    while (n--) dst[(*p)++] = t[n];
+}
+
+static void write_log_file(const char *tag) {
+    static char self[520], dir[520], path[580], ts[24];
+    self[0] = 0; dir[0] = 0; ts[0] = 0;
+    GetModuleFileNameA(NULL, self, sizeof(self));
+    u32 n = 0, slash = 0;
+    while (self[n] && n < sizeof(dir) - 1) {
+        if (self[n] == '\\') slash = n;
+        dir[n] = self[n]; n++;
+    }
+    dir[slash] = 0;
+
+    u8 ft[8]; GetSystemTimeAsFileTime(ft);
+    SYSTEMTIME_LOCAL st; mem_zero(&st, sizeof(st));
+    FileTimeToSystemTime(ft, &st);
+    u32 tp = 0;
+    u16_4(ts, &tp, st.wYear); u16_4(ts, &tp, st.wMonth); u16_4(ts, &tp, st.wDay);
+    ts[tp++] = '_';
+    u16_4(ts, &tp, st.wHour); u16_4(ts, &tp, st.wMinute); u16_4(ts, &tp, st.wSecond);
+    ts[tp] = 0;
+
+    u32 pp = 0;
+    for (u32 i = 0; i < n && dir[i]; i++) path[pp++] = dir[i];
+    path[pp++] = '\\';
+    const char *pre = "reglog_";
+    while (*pre) path[pp++] = *pre++;
+    while (*tag) path[pp++] = *tag++;
+    path[pp++] = '_';
+    for (u32 i = 0; i < tp; i++) path[pp++] = ts[i];
+    const char *ext = ".txt";
+    while (*ext) path[pp++] = *ext++;
+    path[pp] = 0;
+
+    CreateDirectoryA(dir, NULL);
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == (HANDLE)-1) return;
+    DWORD w = 0;
+    if (g_loglen) WriteFile(h, g_log, g_loglen, &w, NULL);
+    CloseHandle(h);
+}
+
+static int relaunch_as_admin(const char *tail) {
+    static char self[520], dir[520], full[1024];
+    self[0] = 0; dir[0] = 0; full[0] = 0;
+    GetModuleFileNameA(NULL, self, sizeof(self));
+    u32 n = 0, slash = 0;
+    while (self[n] && n < sizeof(dir) - 1) {
+        if (self[n] == '\\') slash = n;
+        dir[n] = self[n]; n++;
+    }
+    dir[slash] = 0;
+
+    u32 pp = 0;
+    if (tail) while (*tail && pp < sizeof(full) - 32) full[pp++] = *tail++;
+    const char *mark = " --elevated";
+    while (*mark) full[pp++] = *mark++;
+    full[pp] = 0;
+
+    SHELLEXECUTEINFOA si; mem_zero(&si, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask = SEE_MASK_NOCLOSEPROCESS;
+    si.lpVerb = "runas";
+    si.lpFile = self;
+    si.lpParameters = full;
+    si.lpDirectory = dir;
+    si.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExA(&si)) {
+        out_str("ERROR: self-elevation failed (code="); out_dec(GetLastError());
+        out_str("). Please right-click the EXE and choose 'Run as administrator'.\r\n");
+        out_flush();
+        return 1;
+    }
+    if (si.hProcess) CloseHandle(si.hProcess);
+    return 0;
+}
+
 /* ---------- command line ---------- */
 static const char *next_arg(const char **pp, char *dst, u32 max) {
     const char *p = *pp;
@@ -665,12 +914,19 @@ static u32 run(void) {
     char a0[512], a1[512], a2[512];
     const char *p = GetCommandLineA();
     if (!next_arg(&p, a0, sizeof(a0))) a0[0] = 0;
+    const char *tail = p;            /* original trailing args, for elevation relaunch */
     a1[0] = 0; a2[0] = 0;
     next_arg(&p, a1, sizeof(a1));
     next_arg(&p, a2, sizeof(a2));
 
+    detect_context();
+
     int do_install = 1;
     const char *gendir = NULL;
+
+    if (str_eq(a1, "--elevated")) { g_elevated = 1; a1[0] = 0; }
+    else if (str_eq(a1, "--install") && str_eq(a2, "--elevated")) { g_elevated = 1; a2[0] = 0; }
+
     if (str_eq(a1, "--help") || str_eq(a1, "-h") || str_eq(a1, "/?")) {
         out_str("PrimoCache Server 4.4.1 RegGen (x86, XP compatible)\r\n");
         out_str("Usage:\r\n");
@@ -680,6 +936,8 @@ static u32 run(void) {
         out_str("Registry: HKLM\\SYSTEM\\CurrentControlSet\\Services\\FancyCcV\\Parameters (Data3, Scode; delete Info)\r\n");
         out_str("Automatic install flow handles FancyCcV service; reboot Windows when prompted.\r\n");
         out_flush();
+        write_log_file("pcs");
+        finish_pause(0);
         return 0;
     }
     if (str_eq(a1, "--gen")) {
@@ -689,7 +947,37 @@ static u32 run(void) {
         do_install = 1;
     } else if (a1[0]) {
         out_str("Unknown option: "); out_str(a1); out_str("\r\n"); out_flush();
+        write_log_file("pcs");
+        finish_pause(1);
         return 1;
+    }
+
+    if (do_install) {
+        if (!g_is_admin) {
+            if (!g_elevated) {
+                out_str("Administrator rights are required to modify the service and registry.\r\n");
+                out_str("Requesting elevation ...\r\n");
+                out_flush();
+                if (!relaunch_as_admin(tail)) {
+                    ExitProcess(0);   /* elevated copy takes over; this window closes */
+                }
+                write_log_file("pcs");
+                finish_pause(4);
+                return 4;
+            }
+            out_str("WARN: not running as Administrator; later steps may fail.\r\n");
+            out_flush();
+        }
+        check_single_instance();
+        banner("PrimoCache Server 4.4.1 Registration Tool",
+               "This tool will: temporarily disable service FancyCcV -> stop it ->\r\n"
+               "write the license -> restore startup type -> reload driver -> verify status.\r\n"
+               "Do not close this window while it is running.\r\n\r\n");
+        wait_key("Press any key to continue ...\r\n");
+    } else {
+        check_single_instance();
+        out_str("Generating license files only (no service/registry change).\r\n");
+        out_flush();
     }
 
     seed_rng();
@@ -697,9 +985,11 @@ static u32 run(void) {
     out_str("Generating PrimoCache Server 4.4.1 license ...\r\n");
     if (!generate_license()) {
         out_str("ERROR: no candidate found\r\n"); out_flush();
+        write_log_file("pcs");
+        finish_pause(2);
         return 2;
     }
-    out_str("OK  iterations="); out_dec(g_iters);
+    out_str("License generated: iterations="); out_dec(g_iters);
     out_str(" allowed_days="); out_dec(g_allowed_days);
     out_str(" remaining_days="); out_dec(g_remaining_days);
     out_str("\r\nScode="); out_hex(g_scode, 16);
@@ -717,14 +1007,21 @@ static u32 run(void) {
     if (!do_install) {
         if (!write_lic_txt(gendir)) {
             out_str("ERROR: failed to write license files\r\n"); out_flush();
+            write_log_file("pcs");
+            finish_pause(3);
             return 3;
         }
         out_str("Files written to: "); out_str(gendir); out_str("\r\n");
         out_flush();
+        write_log_file("pcs");
+        finish_pause(0);
         return 0;
     }
 
-    return install_full_flow();
+    u32 rc = install_full_flow();
+    write_log_file("pcs");
+    finish_pause(rc);
+    return rc;
 }
 
 void __stdcall entry(void) {
