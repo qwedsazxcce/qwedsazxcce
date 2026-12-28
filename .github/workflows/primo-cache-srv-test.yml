@@ -1,0 +1,102 @@
+name: primo-cache-srv-4.4.1-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Download and silent install PrimoCache Server 4.4.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          $want = 'cf5b1669b882483e549ee886e3d00124812e3c1b5bf5aae2a5d73b2a12c160b4'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          Write-Host "curl exit=$LASTEXITCODE"
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          Write-Host "size=$((Get-Item $exe).Length) sha256=$h"
+          if ($h -ne $want) { throw "unexpected installer hash $h" }
+          $log = Join-Path $dir 'install.log'
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$log") -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"
+          Start-Sleep -Seconds 5
+          & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV' /s | ForEach-Object { Write-Host $_ }
+          Write-Host '--- installed files ---'
+          Get-ChildItem 'C:\Program Files','C:\Program Files (x86)' -Recurse -Include 'rxpcc.exe','FancyCcV.exe' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ("FILE {0} {1}" -f $_.FullName, $_.Length) }
+          Write-Host '--- Romex SOFTWARE reg ---'
+          & reg.exe query 'HKLM\SOFTWARE\Romex Software' /s | ForEach-Object { Write-Host $_ }
+          & reg.exe query 'HKLM\SOFTWARE\WOW6432Node\Romex Software' /s | ForEach-Object { Write-Host $_ }
+
+      - name: Run rxpcc ver BEFORE license
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $rx = Get-ChildItem 'C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxpcc.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $rx) { Write-Host 'RXPCC_NOT_FOUND'; exit 0 }
+          Write-Host "RXPCC=$($rx.FullName)"
+          & $rx.FullName ver 2>&1 | ForEach-Object { Write-Host "OUT: $_" }
+          Write-Host "VER_EXIT=$LASTEXITCODE"
+
+      - name: Generate license with Python and write registry
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = Join-Path $env:RUNNER_TEMP 'lic'
+          python tools\primo_cache_srv_license_test.py --install --outdir $out
+          Write-Host "PY_EXIT=$LASTEXITCODE"
+          Write-Host '--- Parameters after install ---'
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' | ForEach-Object { Write-Host $_ }
+          Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' | Format-List | Out-String | Write-Host
+
+      - name: Try reload driver with sc stop/start
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host '--- stop ---'
+          & sc.exe stop FancyCcV | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 5
+          & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
+          Write-Host '--- start ---'
+          & sc.exe start FancyCcV | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 6
+          & sc.exe query FancyCcV | ForEach-Object { Write-Host $_ }
+          Write-Host '--- reg after reload ---'
+          & reg.exe query 'HKLM\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' | ForEach-Object { Write-Host $_ }
+          Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters' | Format-List | Out-String | Write-Host
+
+      - name: Run rxpcc ver AFTER license/reload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $rx = Get-ChildItem 'C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxpcc.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $rx) { Write-Host 'RXPCC_NOT_FOUND'; exit 1 }
+          Write-Host "RXPCC=$($rx.FullName)"
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $rx.FullName
+          $psi.Arguments = 'ver'
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $p = [System.Diagnostics.Process]::Start($psi)
+          try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+          if ($p.WaitForExit(25000)) {
+            Write-Host ("RXPCC_OUT " + $p.StandardOutput.ReadToEnd())
+            Write-Host ("RXPCC_ERR " + $p.StandardError.ReadToEnd())
+            Write-Host "RXPCC_VER_EXIT=$($p.ExitCode)"
+          } else { try { $p.Kill() } catch {}; Write-Host 'RXPCC_TIMEOUT' }
+          Write-Host '--- event log FancyCcV ---'
+          Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'Fancy|Primo|rxfcv' -or $_.ProviderName -match 'Fancy|rxfcv' } | Select-Object -First 10 | Format-List TimeCreated,ProviderName,Id,LevelDisplayName,Message | Out-String | Write-Host
