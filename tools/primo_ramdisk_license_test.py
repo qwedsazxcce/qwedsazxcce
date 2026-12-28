@@ -5,7 +5,8 @@ Reproduces the license data layout/encoding used by fancyrd.sys 6.6.0 and the
 algorithm previously verified by static analysis:
   - Data3 (184 bytes) plaintext -> reversible encode -> Scode (16 bytes)
   - candidate = seed ** 17 mod N2 (little-endian 1024-bit modulus from driver)
-  - mode=permanent: flag 0x84, Scode[0] in {0x53 'S', 0x58 'X'}
+  - mode=permanent: flag 0x84, Scode[0] == 0x58 ('X'); 0x52/0x53 need a machine-bound
+    16-byte block (computed inside the driver) and are intentionally not used here
   - mode=term:      flag 0x04, Scode[0] == 0x54 'T'
   - driver time gate: issue FILETIME (candidate[4:12]) <= now and
     elapsed_days = ((now-issue)>>32)//202 < allowed_days (candidate[2:4])
@@ -102,7 +103,12 @@ def simulate_driver(buf: bytes, now_ft: int):
             return 0x80000000
         if not (buf[0x1B] == y[1] and buf[0x1F] == y[12] and buf[0x23] == y[13] and buf[0x27] == y[14]):
             return 0x80000000
+        if y[0] in (0x52, 0x53):
+            # driver also requires buf[0x18:0x28] == machine-derived 16-byte block
+            return 0x80000000
         if blacklisted(buf[0x18:0x28]):
+            return 0x80000000
+        if buf[0x28] != y[0]:
             return 0x80000000
     else:
         if y[0] != 0x54:
@@ -123,7 +129,7 @@ def generate(mode: str, max_iter: int = 3000000):
         seed = seed[:-1] + bytes([seed[-1] & 7])
         cand = pow(int.from_bytes(seed, "little"), 17, N2).to_bytes(128, "little")
         if mode == "permanent":
-            if cand[0] not in (0x53, 0x58):
+            if cand[0] != 0x58:
                 continue
         else:
             if cand[0] != 0x54:
