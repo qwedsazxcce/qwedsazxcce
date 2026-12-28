@@ -58,6 +58,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $gen = Join-Path $env:RUNNER_TEMP 'gen'
+          New-Item -ItemType Directory -Force -Path $gen | Out-Null
           & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --gen $gen
           Write-Host "GEN_EXIT=$LASTEXITCODE"
           Get-ChildItem $gen | ForEach-Object { Write-Host ("GENFILE {0} {1}" -f $_.Name,$_.Length) }
