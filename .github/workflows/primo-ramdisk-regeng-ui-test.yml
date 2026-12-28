@@ -1,0 +1,136 @@
+name: primo-ramdisk-regeng-ui-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ramdisk-ui:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Probe elevation environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & reg.exe query 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' /v EnableLUA 2>&1 | ForEach-Object { Write-Host "REG $_" }
+          & whoami /groups | Select-String -Pattern 'Administrators|Mandatory' | ForEach-Object { Write-Host "WHOAMI $_" }
+          exit 0
+
+      - name: PE headers, imports, SHA256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'tools\PrimoRamdisk6.6_RegGen_x86.exe'
+          Write-Host ("SHA256 " + (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower())
+          python -m pip install --quiet pefile 2>&1 | Out-Null
+          python tools\pe_check.py $exe 'KERNEL32.DLL,ADVAPI32.DLL,CFGMGR32.DLL,SETUPAPI.DLL,SHELL32.DLL' 'ReadConsoleInputA,PeekConsoleInputA,FlushConsoleInputBuffer,CreateMutexA' 'ReadConsoleA'
+          if ($LASTEXITCODE -ne 0) { throw 'PE check failed' }
+
+      - name: Multi-thread --gen and verifier
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path (Get-Location) 'tools\PrimoRamdisk6.6_RegGen_x86.exe'
+          $cpu = [Environment]::ProcessorCount
+          $wantThreads = [Math]::Min([Math]::Max($cpu, 1), 64)
+          Write-Host "CPU_COUNT=$cpu WANT_THREADS=$wantThreads"
+          $dest = Join-Path $env:RUNNER_TEMP 'rdgen'
+          $out = & $exe --gen $dest 2>&1
+          $code = $LASTEXITCODE
+          $text = ($out | Out-String)
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "GEN_EXIT=$code"
+          if ($code -ne 0) { throw "gen exit $code" }
+          $mi = [regex]::Match($text, 'iterations=(\d+) allowed_days=(\d+) remaining_days=(\d+)')
+          $mt = [regex]::Match($text, 'Threads=(\d+)')
+          if (-not $mi.Success) { throw 'missing iterations line' }
+          if (-not $mt.Success) { throw 'missing Threads line' }
+          if ([int]$mt.Groups[1].Value -ne $wantThreads) { throw "threads mismatch: $($mt.Groups[1].Value) vs $wantThreads" }
+          $env:PYTHONPATH = (Join-Path (Get-Location) 'tools')
+          & python tools\verify_ramdisk_license.py $dest
+          if ($LASTEXITCODE -ne 0) { throw 'verify_ramdisk_license failed' }
+          exit 0
+
+      - name: UI test 1 - wait for any key, space accepted, modifier ignored, 1060 message, 30s countdown
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python tools\regeng_ui_test.py wait-space --exe 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --title 'Primo Ramdisk 6.6.0 Registration Tool' --service FancyRd
+          if ($LASTEXITCODE -ne 0) { throw 'wait-space UI test failed' }
+
+      - name: UI test 2 - single instance guard (second launch blocked, first unaffected, mutex release unblocks)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python tools\regeng_ui_test.py double-instance --exe 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --mutex 'PrimoRd66_RegGen_SingleInstance'
+          if ($LASTEXITCODE -ne 0) { throw 'double-instance UI test failed' }
+
+      - name: Download and install Primo Ramdisk 6.6.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'prdmt'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          Write-Host "curl exit=$LASTEXITCODE"
+          $h = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLower()
+          Write-Host "size=$((Get-Item $setup).Length) sha256=$h"
+          if ($h -ne 'dffb6ffec6dcf7d7be5f9aaa92b5a78a11f5dc1ff706cf84cd0579ab3251b725') { throw "unexpected installer hash $h" }
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"; Start-Sleep -Seconds 4
+          & sc.exe query FancyRd | ForEach-Object { Write-Host $_ }
+          exit 0
+
+      - name: UI test 3 - interactive install flow (space -> INSTALL_SUCCESS -> 10s countdown)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python tools\regeng_ui_test.py install-flow --exe 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --title 'Primo Ramdisk 6.6.0 Registration Tool' --service FancyRd
+          if ($LASTEXITCODE -ne 0) { throw 'install-flow UI test failed' }
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          $k = Get-ItemProperty $key
+          $iv = [int64]$k.Info
+          if ($iv -lt 0) { $iv += 4294967296 }
+          Write-Host ("INFO_STATUS=0x{0:x8}" -f $iv)
+          $svc = Get-Service FancyRd
+          Write-Host "SERVICE_STATUS=$($svc.Status)"
+          if ($svc.Status -ne 'Running') { throw 'FancyRd not running' }
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $rx.FullName; $psi.Arguments = 'ver'
+          $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+          $rp = [System.Diagnostics.Process]::Start($psi)
+          try { $rp.StandardInput.WriteLine('Y'); $rp.StandardInput.WriteLine('Y'); $rp.StandardInput.Close() } catch {}
+          $so = $rp.StandardOutput.ReadToEnd(); $se = $rp.StandardError.ReadToEnd(); $rp.WaitForExit(20000) | Out-Null
+          Write-Host ("RXPRD_OUT`n" + $so)
+          if ($so -notmatch 'subscription is activated') { throw 'rxprd says not activated' }
+          if ($so -notmatch 'Valid until') { throw 'rxprd missing validity date' }
+          $log = Get-ChildItem (Split-Path 'tools\PrimoRamdisk6.6_RegGen_x86.exe' -Parent) -Filter 'reglog_rd_*.txt' | Sort-Object LastWriteTime | Select-Object -Last 1
+          if ($null -eq $log) { throw 'reglog_rd_*.txt not written' }
+          Write-Host "REGLOG=$($log.Name) size=$($log.Length)"
+          if ((Get-Content $log.FullName -Raw) -notmatch 'INSTALL_SUCCESS') { throw 'reglog missing INSTALL_SUCCESS' }
+          exit 0
+
+      - name: Non-interactive pipeline install (must skip waits and exit fast)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          $text = ($out | Out-String)
+          $out | Select-Object -Last 12 | ForEach-Object { Write-Host $_ }
+          Write-Host "PIPE_INSTALL_EXIT=$code ELAPSED_MS=$($sw.ElapsedMilliseconds)"
+          if ($code -ne 0) { throw "pipeline install exit $code" }
+          if ($text -notmatch 'INSTALL_SUCCESS') { throw 'pipeline install missing INSTALL_SUCCESS' }
+          if ($text -notmatch 'NO_REBOOT_REQUIRED') { throw 'pipeline install missing NO_REBOOT_REQUIRED' }
+          if ($sw.ElapsedMilliseconds -gt 120000) { throw 'pipeline install took too long (waited?)' }
+          exit 0
