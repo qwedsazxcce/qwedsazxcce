@@ -1,0 +1,365 @@
+name: romex-route2-expired-invalid-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cache-expired-generate:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PrimoCache and load expired license
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -PassThru
+          Start-Sleep -Seconds 25
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 3
+          foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          $scode = [Convert]::FromHexString('58dece367324ee55ee0a40004d18a039')
+          $data3 = [Convert]::FromHexString('b8000000268e4b0f899a6a438601ba1ddece2cab53093015848431413cf58aa03aa14283cd6eea458c9e72e9fedd70881e7acc8b20c1ceac7545bb15ea24a47132a42f8928afdc57578ca7b39df8b5c1b550b1cd6ee697ee7c7c761e46f011bf1718020da86027c3dd94621fbbb189ec17e49a368d450afec31fd563d34641f8ae26c5b79b4e2db4ffc84f951e60256d536a5489ee81e81494b93bb59eaf7462ee52bc7bd8230798bec2a55c31e29c7bc2a1b338903ad573')
+          Set-ItemProperty -Path $key -Name 'Scode' -Value $scode -Type Binary -Force
+          Set-ItemProperty -Path $key -Name 'Data3' -Value $data3 -Type Binary -Force
+          Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+          Write-Host 'EXPIRED_LICENSE_SEEDED'
+          & sc.exe start FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 5
+          & sc.exe query FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          $k = Get-ItemProperty $key
+          $iv = if ($null -ne $k.Info) { [int64]$k.Info } else { 0 }; if ($iv -lt 0) { $iv += 4294967296 }
+          Write-Host ("EXPIRED_INFO=0x{0:x8}" -f $iv)
+          if ($iv -eq 0x50000000) { Write-Host 'EXPIRED_STATE_CONFIRMED' } else { Write-Host 'EXPIRED_STATE_UNEXPECTED' }
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = 'C:\Program Files\PrimoCache\rxpcc.exe'; $psi.Arguments = 'ver'
+          $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+          $rr = [System.Diagnostics.Process]::Start($psi)
+          try { $rr.StandardInput.WriteLine('Y'); $rr.StandardInput.Close() } catch {}
+          Write-Host ('BEFORE_RXPCC_OUT=' + (($rr.StandardOutput.ReadToEnd() -replace "`r?`n", ' | ').Trim()))
+          Write-Host ('BEFORE_RXPCC_EXIT=' + $rr.ExitCode)
+          exit 0
+
+      - name: Rerun EXE on expired running driver and export written license
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          $out = & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "REGEN_EXIT=$LASTEXITCODE"
+          $text = ($out | Out-String)
+          $m = [regex]::Match($text, 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m.Success) { Write-Host 'NO_EXPECTED_FOUND'; $expected = '0x00000000' } else { $expected = $m.Groups[1].Value }
+          Write-Host "EXPECTED_STATUS=$expected"
+          & sc.exe qc FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          $art = Join-Path $env:GITHUB_WORKSPACE 'artifacts\cache_expired'
+          New-Item -ItemType Directory -Force -Path $art | Out-Null
+          $k = Get-ItemProperty $key
+          [IO.File]::WriteAllBytes((Join-Path $art 'scode.bin'), [byte[]]$k.Scode)
+          [IO.File]::WriteAllBytes((Join-Path $art 'data3.bin'), [byte[]]$k.Data3)
+          Set-Content -Path (Join-Path $art 'expected.txt') -Value $expected -NoNewline
+          Get-ChildItem $art | ForEach-Object { Write-Host "ARTIFACT_FILE $($_.Name) $($_.Length)" }
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cache-expired-license
+          path: artifacts/cache_expired/*
+
+  cache-expired-reload:
+    needs: cache-expired-generate
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cache-expired-license
+          path: artifacts/cache_expired
+      - name: Fresh install then load exported license as next boot and verify active
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -PassThru
+          Start-Sleep -Seconds 25
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 3
+          foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          $expected = (Get-Content 'artifacts\cache_expired\expected.txt' -Raw).Trim()
+          $scode = [IO.File]::ReadAllBytes('artifacts\cache_expired\scode.bin')
+          $data3 = [IO.File]::ReadAllBytes('artifacts\cache_expired\data3.bin')
+          Set-ItemProperty -Path $key -Name 'Scode' -Value $scode -Type Binary -Force
+          Set-ItemProperty -Path $key -Name 'Data3' -Value $data3 -Type Binary -Force
+          Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+          & sc.exe start FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 5
+          $k = Get-ItemProperty $key
+          $iv = if ($null -ne $k.Info) { [int64]$k.Info } else { 0 }; if ($iv -lt 0) { $iv += 4294967296 }
+          $hex = ('0x{0:x8}' -f $iv)
+          Write-Host "RELOAD_INFO=$hex EXPECTED=$expected"
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = 'C:\Program Files\PrimoCache\rxpcc.exe'; $psi.Arguments = 'ver'
+          $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+          $rr = [System.Diagnostics.Process]::Start($psi)
+          try { $rr.StandardInput.WriteLine('Y'); $rr.StandardInput.Close() } catch {}
+          $so = $rr.StandardOutput.ReadToEnd(); $rr.WaitForExit(15000) | Out-Null
+          Write-Host ('RELOAD_RXPCC_OUT=' + (($so -replace "`r?`n", ' | ').Trim()))
+          if ($hex -ne $expected) { throw "reload Info mismatch: got $hex want $expected" }
+          if ($so -notmatch 'subscription is activated' -or $so -notmatch 'Valid until') { throw 'reload not activated' }
+          Write-Host 'CACHE_EXPIRED_REREGISTER_RELOAD_OK'
+          exit 0
+
+  cache-invalid-generate:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PrimoCache and load invalid license
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -PassThru
+          Start-Sleep -Seconds 25
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 3
+          foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          $scode = [byte[]]::new(16); for ($i=0; $i -lt 16; $i++) { $scode[$i] = 0xFF }
+          $data3 = [byte[]]::new(184); for ($i=0; $i -lt 184; $i++) { $data3[$i] = 0xFF }
+          Set-ItemProperty -Path $key -Name 'Scode' -Value $scode -Type Binary -Force
+          Set-ItemProperty -Path $key -Name 'Data3' -Value $data3 -Type Binary -Force
+          Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+          Write-Host 'INVALID_LICENSE_SEEDED'
+          & sc.exe start FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 5
+          & sc.exe query FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          $k = Get-ItemProperty $key
+          $iv = if ($null -ne $k.Info) { [int64]$k.Info } else { 0 }; if ($iv -lt 0) { $iv += 4294967296 }
+          Write-Host ("INVALID_INFO=0x{0:x8}" -f $iv)
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = 'C:\Program Files\PrimoCache\rxpcc.exe'; $psi.Arguments = 'ver'
+          $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+          $rr = [System.Diagnostics.Process]::Start($psi)
+          try { $rr.StandardInput.WriteLine('Y'); $rr.StandardInput.Close() } catch {}
+          Write-Host ('INVALID_RXPCC_OUT=' + (($rr.StandardOutput.ReadToEnd() -replace "`r?`n", ' | ').Trim()))
+          exit 0
+
+      - name: Rerun EXE on invalid running driver and export written license
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          $out = & 'tools\PrimoCache_Srv_4.4.1_RegGen.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "REGEN_EXIT=$LASTEXITCODE"
+          $text = ($out | Out-String)
+          $m = [regex]::Match($text, 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m.Success) { Write-Host 'NO_EXPECTED_FOUND'; $expected = '0x00000000' } else { $expected = $m.Groups[1].Value }
+          Write-Host "EXPECTED_STATUS=$expected"
+          & sc.exe qc FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          $art = Join-Path $env:GITHUB_WORKSPACE 'artifacts\cache_invalid'
+          New-Item -ItemType Directory -Force -Path $art | Out-Null
+          $k = Get-ItemProperty $key
+          [IO.File]::WriteAllBytes((Join-Path $art 'scode.bin'), [byte[]]$k.Scode)
+          [IO.File]::WriteAllBytes((Join-Path $art 'data3.bin'), [byte[]]$k.Data3)
+          Set-Content -Path (Join-Path $art 'expected.txt') -Value $expected -NoNewline
+          Get-ChildItem $art | ForEach-Object { Write-Host "ARTIFACT_FILE $($_.Name) $($_.Length)" }
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cache-invalid-license
+          path: artifacts/cache_invalid/*
+
+  cache-invalid-reload:
+    needs: cache-invalid-generate
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cache-invalid-license
+          path: artifacts/cache_invalid
+      - name: Fresh install then load exported license and verify active
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyCcV\Parameters'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -PassThru
+          Start-Sleep -Seconds 25
+          Get-Process -Name 'FancyCcV' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 2
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          Start-Sleep -Seconds 3
+          foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          $expected = (Get-Content 'artifacts\cache_invalid\expected.txt' -Raw).Trim()
+          $scode = [IO.File]::ReadAllBytes('artifacts\cache_invalid\scode.bin')
+          $data3 = [IO.File]::ReadAllBytes('artifacts\cache_invalid\data3.bin')
+          Set-ItemProperty -Path $key -Name 'Scode' -Value $scode -Type Binary -Force
+          Set-ItemProperty -Path $key -Name 'Data3' -Value $data3 -Type Binary -Force
+          Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+          & sc.exe start FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 5
+          $k = Get-ItemProperty $key
+          $iv = if ($null -ne $k.Info) { [int64]$k.Info } else { 0 }; if ($iv -lt 0) { $iv += 4294967296 }
+          $hex = ('0x{0:x8}' -f $iv)
+          Write-Host "RELOAD_INFO=$hex EXPECTED=$expected"
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = 'C:\Program Files\PrimoCache\rxpcc.exe'; $psi.Arguments = 'ver'
+          $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+          $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+          $rr = [System.Diagnostics.Process]::Start($psi)
+          try { $rr.StandardInput.WriteLine('Y'); $rr.StandardInput.Close() } catch {}
+          $so = $rr.StandardOutput.ReadToEnd(); $rr.WaitForExit(15000) | Out-Null
+          Write-Host ('RELOAD_RXPCC_OUT=' + (($so -replace "`r?`n", ' | ').Trim()))
+          if ($hex -ne $expected) { throw "reload Info mismatch: got $hex want $expected" }
+          if ($so -notmatch 'subscription is activated' -or $so -notmatch 'Valid until') { throw 'reload not activated' }
+          Write-Host 'CACHE_INVALID_REREGISTER_RELOAD_OK'
+          exit 0
+
+  ramdisk-expired-invalid:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Primo Ramdisk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"
+          Start-Sleep -Seconds 4
+          & sc.exe qc FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          exit 0
+
+      - name: Expired then invalid re-register end-to-end on FancyRd
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          $dev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' } | Select-Object -First 1
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          function Reload-FancyRd([string]$tag) {
+            if (-not $dev) { throw 'no Primo Ramdisk PnP device' }
+            Write-Host "RELOAD $($dev.InstanceId) [$tag]"
+            try { Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $($_.Exception.Message)" }
+            Start-Sleep -Seconds 2
+            try { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $($_.Exception.Message)" }
+            Start-Sleep -Seconds 3
+          }
+          function Get-InfoHex {
+            $k = Get-ItemProperty $key
+            if ($null -eq $k.Info) { return '<absent>' }
+            $iv = [int64]$k.Info; if ($iv -lt 0) { $iv += 4294967296 }
+            return ('0x{0:x8}' -f $iv)
+          }
+          function Invoke-Rxprd([string]$tag) {
+            if (-not $rx) { throw 'rxprd not found' }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName; $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd(); $p.WaitForExit(20000) | Out-Null
+            Write-Host ("RXPRD[$tag] EXIT=$($p.ExitCode) OUT=" + (($so -replace "`r?`n", ' | ').Trim()) + " ERR=" + (($se -replace "`r?`n", ' | ').Trim()))
+            return $so
+          }
+          function Seed-License([string]$scodeHex, [string]$data3Hex) {
+            foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+            Set-ItemProperty -Path $key -Name 'Scode' -Value ([Convert]::FromHexString($scodeHex)) -Type Binary -Force
+            Set-ItemProperty -Path $key -Name 'Data3' -Value ([Convert]::FromHexString($data3Hex)) -Type Binary -Force
+            Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+          }
+
+          Write-Host '===== PHASE A: EXPIRED LICENSE ====='
+          Seed-License '582ee34fdebcdbae16535300b6e54165' 'b80000008b167ef4b1e27d4323038a077b94e383aa3b703f0347e8cd384b32c94788b29c784c406c9c9da8fad0df3dd146b010a3d0fe9f704329983afa31670cac6ea721d5a054fecf741b329bf41e44b37d3886112b6a847e2015d23c974b6bb6bc08be851c73a6971c9660f831bb7ea193e4e181fac0cb8f7d0ddd33829038d629af847e0bb5ce3728fc46c62db5ad3ffda4d53de0caa6f9d000da5443687ea564fcdcc8337d46d9eb9e6063ebbb57534d9f6a6b711351'
+          Reload-FancyRd 'seed-expired'
+          Start-Sleep -Seconds 2
+          $expInfo = Get-InfoHex
+          Write-Host "EXPIRED_INFO=$expInfo"
+          $beforeExp = Invoke-Rxprd 'expired-before-regen'
+          if ($expInfo -ne '0x50000000') { throw "expired Info unexpected: $expInfo" }
+          if ($beforeExp -match 'subscription is activated') { throw 'expired license still reported activated' }
+
+          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "EXPIRED_REGEN_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen exit $LASTEXITCODE" }
+          $m = [regex]::Match(($out | Out-String), 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m.Success) { throw 'cannot parse EXPECTED status (expired)' }
+          $expected1 = $m.Groups[1].Value
+          Reload-FancyRd 'after-expired-regen'
+          Start-Sleep -Seconds 2
+          $after1 = Get-InfoHex
+          Write-Host "EXPIRED_REREGISTER_INFO=$after1 EXPECTED=$expected1"
+          $rx1 = Invoke-Rxprd 'after-expired-regen'
+          if ($after1 -ne $expected1) { throw "expired re-register Info mismatch: got $after1 want $expected1" }
+          if ($rx1 -notmatch 'subscription is activated' -or $rx1 -notmatch 'Valid until') { throw 'expired re-register not activated' }
+          Write-Host 'RAMDISK_EXPIRED_REREGISTER_OK'
+
+          Write-Host '===== PHASE B: INVALID LICENSE ====='
+          $badScode = ('ff' * 16)
+          $badData3 = ('ff' * 184)
+          Seed-License $badScode $badData3
+          Reload-FancyRd 'seed-invalid'
+          Start-Sleep -Seconds 2
+          $badInfo = Get-InfoHex
+          Write-Host "INVALID_INFO=$badInfo"
+          $beforeBad = Invoke-Rxprd 'invalid-before-regen'
+          if ($beforeBad -match 'subscription is activated') { throw 'invalid license still reported activated' }
+
+          $out2 = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out2 | ForEach-Object { Write-Host $_ }
+          Write-Host "INVALID_REGEN_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen exit $LASTEXITCODE" }
+          $m2 = [regex]::Match(($out2 | Out-String), 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m2.Success) { throw 'cannot parse EXPECTED status (invalid)' }
+          $expected2 = $m2.Groups[1].Value
+          Reload-FancyRd 'after-invalid-regen'
+          Start-Sleep -Seconds 2
+          $after2 = Get-InfoHex
+          Write-Host "INVALID_REREGISTER_INFO=$after2 EXPECTED=$expected2"
+          $rx2 = Invoke-Rxprd 'after-invalid-regen'
+          if ($after2 -ne $expected2) { throw "invalid re-register Info mismatch: got $after2 want $expected2" }
+          if ($rx2 -notmatch 'subscription is activated' -or $rx2 -notmatch 'Valid until') { throw 'invalid re-register not activated' }
+          Write-Host 'RAMDISK_INVALID_REREGISTER_OK'
+          exit 0
