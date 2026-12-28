@@ -1,0 +1,167 @@
+name: romex-rd-route2-term-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rd-term-flow:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Primo Ramdisk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"
+          Start-Sleep -Seconds 4
+          & sc.exe qc FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          exit 0
+
+      - name: Term license seed, expiry via clock, re-register, then invalid re-register
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          $dev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' } | Select-Object -First 1
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          function Reload-FancyRd([string]$tag) {
+            if (-not $dev) { throw 'no PnP device' }
+            Write-Host "RELOAD $($dev.InstanceId) [$tag]"
+            try { Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "DISABLE_ERR $($_.Exception.Message)" }
+            Start-Sleep -Seconds 2
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host "AFTER_DISABLE $_" }
+            try { Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction Stop } catch { Write-Host "ENABLE_ERR $($_.Exception.Message)" }
+            Start-Sleep -Seconds 3
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host "AFTER_ENABLE $_" }
+          }
+          function Get-InfoHex {
+            $k = Get-ItemProperty $key
+            if ($null -eq $k.Info) { return '<absent>' }
+            $iv = [int64]$k.Info; if ($iv -lt 0) { $iv += 4294967296 }
+            return ('0x{0:x8}' -f $iv)
+          }
+          function Invoke-Rxprd([string]$tag) {
+            if (-not $rx) { throw 'rxprd not found' }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName; $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            $so = $p.StandardOutput.ReadToEnd(); $se = $p.StandardError.ReadToEnd(); $p.WaitForExit(20000) | Out-Null
+            Write-Host ("RXPRD[$tag] EXIT=$($p.ExitCode) OUT=" + (($so -replace "`r?`n", ' | ').Trim()) + " ERR=" + (($se -replace "`r?`n", ' | ').Trim()))
+            return $so
+          }
+          function Write-Known-License([string]$scodeHex, [string]$data3Hex, [string]$tag) {
+            New-Item -Path $key -Force | Out-Null
+            foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+            $scode = [Convert]::FromHexString($scodeHex)
+            $data3 = [Convert]::FromHexString($data3Hex)
+            New-ItemProperty -Path $key -Name 'Scode' -Value $scode -PropertyType Binary -Force | Out-Null
+            New-ItemProperty -Path $key -Name 'Data3' -Value $data3 -PropertyType Binary -Force | Out-Null
+            Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
+            $rk = 'HKLM:\SOFTWARE\Romex Software\FancyRd'
+            New-Item -Path $rk -Force | Out-Null
+            New-ItemProperty -Path $rk -Name 'Edition' -Value 6 -PropertyType DWord -Force | Out-Null
+            $rk32 = 'HKLM:\SOFTWARE\WOW6432Node\Romex Software\FancyRd'
+            New-Item -Path $rk32 -Force | Out-Null
+            New-ItemProperty -Path $rk32 -Name 'Edition' -Value 6 -PropertyType DWord -Force | Out-Null
+            $chk = Get-ItemProperty $key
+            Write-Host ("WRITE_$tag scode_len=$($chk.Scode.Length) data3_len=$($chk.Data3.Length) scode_hex=" + [BitConverter]::ToString($chk.Scode).Replace('-','').ToLower())
+          }
+
+          Write-Host '===== STEP 0: generate term license with EXE --gen and seed it ====='
+          $gen = Join-Path $env:RUNNER_TEMP 'rdterm'
+          Remove-Item -Recurse -Force $gen -ErrorAction SilentlyContinue
+          $go = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --gen $gen --mode term --max-iter 50000000 2>&1
+          $go | ForEach-Object { Write-Host $_ }
+          Write-Host "GEN_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw 'term --gen failed' }
+          $gm = [regex]::Match(($go | Out-String), 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $gm.Success) { throw 'cannot parse term expected' }
+          $termExpected = $gm.Groups[1].Value
+          Write-Host "TERM_EXPECTED=$termExpected"
+          $termScode = [Convert]::ToHexString([IO.File]::ReadAllBytes((Join-Path $gen 'scode.bin')))
+          $termData3 = [Convert]::ToHexString([IO.File]::ReadAllBytes((Join-Path $gen 'data3.bin')))
+          Write-Known-License $termScode $termData3 'term'
+          Reload-FancyRd 'seed-term'
+          Start-Sleep -Seconds 2
+          $termInfo = Get-InfoHex
+          Write-Host "TERM_SEEDED_INFO=$termInfo EXPECTED=$termExpected"
+          Invoke-Rxprd 'term-seeded' | Out-Null
+          if ($termInfo -ne $termExpected) { throw "term seed Info mismatch: got $termInfo want $termExpected" }
+
+          Write-Host '===== STEP 1: advance clock +200y -> term license expired ====='
+          & sc.exe stop w32time 2>&1 | Out-Null
+          $orig = Get-Date
+          $moved = $false
+          try {
+            Set-Date -Date $orig.AddYears(200) -ErrorAction Stop
+            $moved = $true
+            Write-Host "FUTURE_TIME=$((Get-Date).ToString('o'))"
+            Reload-FancyRd 'term-expiry-plus200y'
+            Start-Sleep -Seconds 2
+            $expInfo = Get-InfoHex
+            Write-Host "EXPIRED_INFO=$expInfo"
+            $rxExp = Invoke-Rxprd 'term-expired'
+            if ($expInfo -ne '0x40000000') { throw "expired term Info unexpected: $expInfo" }
+            if ($rxExp -match 'subscription is activated') { throw 'term license still activated at +200y' }
+            Write-Host 'TERM_EXPIRY_OK'
+          } finally {
+            if ($moved) {
+              try { Set-Date -Date $orig -ErrorAction Stop; Write-Host "RESTORED_TIME=$((Get-Date).ToString('o'))" } catch { Write-Host "RESTORE_TIME_ERROR $($_.Exception.Message)" }
+            }
+            Start-Service w32time -ErrorAction SilentlyContinue
+          }
+          Write-Host '===== STEP 2: clock restored, driver still holds expired state; run EXE re-register ====='
+          $stillExp = Get-InfoHex
+          Write-Host "BEFORE_REGEN_INFO=$stillExp"
+          $out = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "EXPIRED_REGEN_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen exit $LASTEXITCODE" }
+          $m = [regex]::Match(($out | Out-String), 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m.Success) { throw 'cannot parse EXPECTED status (expired)' }
+          $expected1 = $m.Groups[1].Value
+          Reload-FancyRd 'after-expired-regen'
+          Start-Sleep -Seconds 2
+          $after1 = Get-InfoHex
+          Write-Host "EXPIRED_REREGISTER_INFO=$after1 EXPECTED=$expected1"
+          $rx1 = Invoke-Rxprd 'after-expired-regen'
+          if ($after1 -ne $expected1) { throw "expired re-register Info mismatch: got $after1 want $expected1" }
+          if ($rx1 -notmatch 'subscription is activated' -or $rx1 -notmatch 'Valid until') { throw 'expired re-register not activated' }
+          Write-Host 'RAMDISK_EXPIRED_REREGISTER_OK'
+
+          Write-Host '===== STEP 3: invalid license re-register ====='
+          Write-Known-License ('ff' * 16) ('ff' * 184) 'invalid'
+          Reload-FancyRd 'seed-invalid'
+          Start-Sleep -Seconds 2
+          $badInfo = Get-InfoHex
+          Write-Host "INVALID_INFO=$badInfo"
+          $beforeBad = Invoke-Rxprd 'invalid-before-regen'
+          if ($beforeBad -match 'subscription is activated') { throw 'invalid license still reported activated' }
+          $out2 = & 'tools\PrimoRamdisk6.6_RegGen_x86.exe' --install 2>&1
+          $out2 | ForEach-Object { Write-Host $_ }
+          Write-Host "INVALID_REGEN_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "RegGen exit $LASTEXITCODE" }
+          $m2 = [regex]::Match(($out2 | Out-String), 'Expected Info status=(0x[0-9a-f]{8})')
+          if (-not $m2.Success) { throw 'cannot parse EXPECTED status (invalid)' }
+          $expected2 = $m2.Groups[1].Value
+          Reload-FancyRd 'after-invalid-regen'
+          Start-Sleep -Seconds 2
+          $after2 = Get-InfoHex
+          Write-Host "INVALID_REREGISTER_INFO=$after2 EXPECTED=$expected2"
+          $rx2 = Invoke-Rxprd 'after-invalid-regen'
+          if ($after2 -ne $expected2) { throw "invalid re-register Info mismatch: got $after2 want $expected2" }
+          if ($rx2 -notmatch 'subscription is activated' -or $rx2 -notmatch 'Valid until') { throw 'invalid re-register not activated' }
+          Write-Host 'RAMDISK_INVALID_REREGISTER_OK'
+          exit 0
