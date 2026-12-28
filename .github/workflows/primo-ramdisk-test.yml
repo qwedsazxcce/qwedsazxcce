@@ -116,7 +116,7 @@ jobs:
           Write-Host '=== PnP devices ==='
           Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' -or $_.FriendlyName -match 'Primo|Ramdisk' } | Format-List InstanceId,Status,Class,FriendlyName,Problem,ProblemDescription | Out-String | Write-Host
           Write-Host '=== installed files (exe/sys/inf) ==='
-          Get-ChildItem 'C:\Program Files\Romex Software','C:\Program Files (x86)\Romex Software' -Recurse -ErrorAction SilentlyContinue -Include '*.exe','*.sys','*.inf' | ForEach-Object { Write-Host ("{0}  {1}" -f $_.FullName, $_.Length) }
+          Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files\Romex Software' -Recurse -ErrorAction SilentlyContinue -Include '*.exe','*.sys','*.inf' | ForEach-Object { Write-Host ("{0}  {1}" -f $_.FullName, $_.Length) }
           Write-Host '=== Romex SOFTWARE registry ==='
           foreach ($rk in @('HKLM:\SOFTWARE\Romex Software','HKLM:\SOFTWARE\WOW6432Node\Romex Software')) {
             if (Test-Path $rk) {
@@ -155,6 +155,105 @@ jobs:
           New-ItemProperty -Path $key -Name 'Data3' -PropertyType Binary -Value $data3 -Force | Out-Null
           Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
           Write-Host "WROTE Scode=$($scode.Length)B Data3=$($data3.Length)B and removed Info"
+
+          $cs = @'
+          using System;
+          using System.Runtime.InteropServices;
+          
+          public static class DriverCtl {
+              [StructLayout(LayoutKind.Sequential)]
+              public struct LUID { public uint LowPart; public int HighPart; }
+              [StructLayout(LayoutKind.Sequential)]
+              public struct TOKEN_PRIVILEGES { public int PrivilegeCount; public LUID Luid; public int Attributes; }
+              [StructLayout(LayoutKind.Sequential)]
+              public struct UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+          
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr token);
+              [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool LookupPrivilegeValue(string sys, string name, out LUID luid);
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES tp, int len, IntPtr prev, IntPtr retLen);
+              [DllImport("ntdll.dll")]
+              static extern int NtUnloadDriver(ref UNICODE_STRING name);
+              [DllImport("ntdll.dll")]
+              static extern int NtLoadDriver(ref UNICODE_STRING name);
+          
+              public static int EnableLoadDriverPrivilege() {
+                  IntPtr tok;
+                  if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, 0x28, out tok))
+            return Marshal.GetLastWin32Error();
+                  LUID luid;
+                  if (!LookupPrivilegeValue(null, "SeLoadDriverPrivilege", out luid))
+            return Marshal.GetLastWin32Error();
+                  TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                  tp.PrivilegeCount = 1;
+                  tp.Luid = luid;
+                  tp.Attributes = 2;
+                  AdjustTokenPrivileges(tok, false, ref tp, Marshal.SizeOf(typeof(TOKEN_PRIVILEGES)), IntPtr.Zero, IntPtr.Zero);
+                  return Marshal.GetLastWin32Error();
+              }
+              static UNICODE_STRING Make(string s) {
+                  UNICODE_STRING u = new UNICODE_STRING();
+                  u.Buffer = Marshal.StringToHGlobalUni(s);
+                  u.Length = (ushort)(s.Length * 2);
+                  u.MaximumLength = (ushort)((s.Length + 1) * 2);
+                  return u;
+              }
+              public static int Unload(string svc) {
+                  UNICODE_STRING u = Make(svc);
+                  try { return NtUnloadDriver(ref u); } finally { Marshal.FreeHGlobal(u.Buffer); }
+              }
+              public static int Load(string svc) {
+                  UNICODE_STRING u = Make(svc);
+                  try { return NtLoadDriver(ref u); } finally { Marshal.FreeHGlobal(u.Buffer); }
+              }
+          }
+          '@
+          Add-Type -TypeDefinition $cs -Language CSharp
+          $privErr = [DriverCtl]::EnableLoadDriverPrivilege()
+          Write-Host ("PRIV_ADJUST win32err=0x{0:X}" -f $privErr)
+          $svcName = '\Registry\Machine\System\CurrentControlSet\Services\FancyRd'
+          $dev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'FANCY' } | Select-Object -First 1
+          if ($dev) {
+            Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            Write-Host "DISABLED_PNP $($dev.InstanceId)"
+          }
+          $rUnload = [DriverCtl]::Unload($svcName)
+          Write-Host ("NTUNLOAD=0x{0:X8}" -f $rUnload)
+          Start-Sleep -Seconds 3
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+          if ($rUnload -eq 0) {
+            $rLoad = [DriverCtl]::Load($svcName)
+            Write-Host ("NTLOAD=0x{0:X8}" -f $rLoad)
+            Start-Sleep -Seconds 3
+            & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host $_ }
+            Show-Params 'after-ntload'
+            if ($dev) {
+              Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 2
+              & pnputil.exe /restart-device "$($dev.InstanceId)" 2>&1 | ForEach-Object { Write-Host $_ }
+              Start-Sleep -Seconds 3
+            }
+            Show-Params 'after-reload-and-pnp'
+          } else {
+            Write-Host '=== fallback: create second demand-start service FancyRdLab ==='
+            Copy-Item 'C:\Windows\System32\drivers\fancyrd.sys' 'C:\Windows\System32\drivers\fancyrd_lab.sys' -Force
+            & sc.exe create FancyRdLab type= kernel start= demand binPath= '\SystemRoot\System32\drivers\fancyrd_lab.sys' DisplayName= 'FancyRdLab' 2>&1 | ForEach-Object { Write-Host $_ }
+            $lk = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRdLab\Parameters'
+            if (-not (Test-Path $lk)) { New-Item $lk -Force | Out-Null }
+            New-ItemProperty -Path $lk -Name 'Scode' -PropertyType Binary -Value $scode -Force | Out-Null
+            New-ItemProperty -Path $lk -Name 'Data3' -PropertyType Binary -Value $data3 -Force | Out-Null
+            & sc.exe start FancyRdLab 2>&1 | ForEach-Object { Write-Host $_ }
+            Write-Host "SC_START_LAB_EXIT=$LASTEXITCODE"
+            Start-Sleep -Seconds 3
+            & sc.exe query FancyRdLab 2>&1 | ForEach-Object { Write-Host $_ }
+            if (Test-Path $lk) {
+              Write-Host '----- FancyRdLab Parameters -----'
+              Get-ItemProperty $lk | Format-List | Out-String | Write-Host
+            }
+          }
 
           function Show-Params([string]$tag) {
             Write-Host "----- Parameters after $tag -----"
@@ -231,14 +330,33 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          $rx = Get-ChildItem 'C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $rx) { Write-Host 'RXPRD_NOT_FOUND'; exit 0 }
           Write-Host "RXPRD=$($rx.FullName)"
-          foreach ($a in @('ver','ls')) {
-            Write-Host "=== rxprd $a ==="
-            & $rx.FullName $a 2>&1 | ForEach-Object { Write-Host $_ }
-            Write-Host "RXPRD_${a}_EXIT=$LASTEXITCODE"
+          function Invoke-Rxprd([string]$cmdline, [string]$tag) {
+            Write-Host "=== rxprd $tag ==="
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName
+            $psi.Arguments = $cmdline
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            try { $p.StandardInput.WriteLine('Y'); $p.StandardInput.WriteLine('Y'); $p.StandardInput.Close() } catch {}
+            if ($p.WaitForExit(25000)) {
+              Write-Host ("RXPRD_OUT " + $p.StandardOutput.ReadToEnd())
+              $err = $p.StandardError.ReadToEnd()
+              if ($err) { Write-Host ("RXPRD_ERR " + $err) }
+              Write-Host "RXPRD_$($tag)_EXIT=$($p.ExitCode)"
+            } else {
+              try { $p.Kill() } catch {}
+              Write-Host "RXPRD_$($tag)_TIMEOUT"
+            }
           }
+          Invoke-Rxprd 'ver' 'ver'
+          Invoke-Rxprd 'ls' 'ls'
           exit 0
 
       - name: Point all Romex domains to 127.0.0.1 in hosts and verify
