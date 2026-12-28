@@ -1,0 +1,77 @@
+name: primo-gui-diag
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Install PrimoCache Server 4.4.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'pcs'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoCache_Srv_Setup_4.4.1.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 240 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-cache/PrimoCache_Srv_Setup_4.4.1.exe'
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          if ($h -ne 'cf5b1669b882483e549ee886e3d00124812e3c1b5bf5aae2a5d73b2a12c160b4') { throw "unexpected installer hash $h" }
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -PassThru
+          Start-Sleep -Seconds 25
+          Write-Host "SETUP_HAS_EXITED=$($p.HasExited)"
+          exit 0
+
+      - name: Diag after Cache install (list exe, windows, try launch)
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'diag_cache'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_diag.ps1 -OutDir $outDir -TryExes 'C:\Program Files\PrimoCache\FancyCcV.exe;C:\Program Files\PrimoCache\rxpcc.exe' 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'diag_cache.txt')
+          Get-Process -Name 'FancyCcV','PrimoCache*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+          exit 0
+
+      - name: Upload Cache diag
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-cache
+          path: |
+            ${{ runner.temp }}\diag_cache.txt
+            ${{ runner.temp }}\diag_cache\*
+          if-no-files-found: warn
+
+      - name: Install Primo Ramdisk 6.6.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'prd'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $exe 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          if ($h -ne 'dffb6ffec6dcf7d7be5f9aaa92b5a78a11f5dc1ff706cf84cd0579ab3251b725') { throw "unexpected installer hash $h" }
+          $p = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"; Start-Sleep -Seconds 4
+          exit 0
+
+      - name: Diag after Ramdisk install (list exe, windows, try launch)
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP 'diag_rd'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui_diag.ps1 -OutDir $outDir -TryExes 'C:\Program Files\Primo Ramdisk\rxprd.exe' 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'diag_rd.txt')
+          exit 0
+
+      - name: Upload Ramdisk diag
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-ramdisk
+          path: |
+            ${{ runner.temp }}\diag_rd.txt
+            ${{ runner.temp }}\diag_rd\*
+          if-no-files-found: warn
