@@ -109,9 +109,17 @@ class ConsoleSession:
         self.hout = None
 
     def __enter__(self):
-        k32.FreeConsole()
-        if not k32.AttachConsole(self.pid):
-            raise OSError("AttachConsole(%d) failed, winerr=%d" % (self.pid, ctypes.get_last_error()))
+        # The console for a CREATE_NEW_CONSOLE child may take a few ms to exist;
+        # retry AttachConsole instead of failing on an early ERROR_INVALID_HANDLE.
+        deadline = time.time() + 10
+        while True:
+            k32.FreeConsole()
+            if k32.AttachConsole(self.pid):
+                break
+            err = ctypes.get_last_error()
+            if time.time() > deadline:
+                raise OSError("AttachConsole(%d) failed, winerr=%d" % (self.pid, err))
+            time.sleep(0.1)
         self.hin = k32.CreateFileW("CONIN$", GENERIC_READ | GENERIC_WRITE,
                                    FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None)
         self.hout = k32.CreateFileW("CONOUT$", GENERIC_READ | GENERIC_WRITE,
