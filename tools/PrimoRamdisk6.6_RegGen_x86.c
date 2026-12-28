@@ -68,6 +68,46 @@ __declspec(dllimport) int __stdcall ControlService(void *svc, DWORD ctrl, void *
 __declspec(dllimport) int __stdcall StartServiceA(void *svc, DWORD argc, const char **argv);
 __declspec(dllimport) void __stdcall Sleep(DWORD ms);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
+__declspec(dllimport) void * __stdcall CreateThread(void *sec, DWORD stack,
+                                                   DWORD (__stdcall *start)(void *),
+                                                   void *param, DWORD flags, DWORD *tid);
+__declspec(dllimport) DWORD __stdcall WaitForSingleObject(HANDLE h, DWORD ms);
+__declspec(dllimport) LONG __stdcall InterlockedCompareExchange(volatile LONG *dest, LONG exch, LONG comp);
+__declspec(dllimport) void __stdcall GetSystemInfo(void *si);
+
+typedef struct {
+    DWORD dwOemId;
+    DWORD dwPageSize;
+    void *lpMinimumApplicationAddress;
+    void *lpMaximumApplicationAddress;
+    DWORD *dwActiveProcessorMask;
+    DWORD dwNumberOfProcessors;
+    DWORD dwProcessorType;
+    DWORD dwAllocationGranularity;
+    u16 wProcessorLevel;
+    u16 wProcessorRevision;
+} SYSTEM_INFO;
+/* PnP device control: enumerate the Primo Ramdisk root device and stop/restart it. */
+__declspec(dllimport) void * __stdcall SetupDiGetClassDevsA(void *guid, const char *enumerator, void *hwnd, DWORD flags);
+__declspec(dllimport) int __stdcall SetupDiEnumDeviceInfo(void *set, DWORD index, void *data);
+__declspec(dllimport) int __stdcall SetupDiGetDeviceRegistryPropertyA(void *set, void *data, DWORD prop,
+                                                                      DWORD *type, u8 *buf, DWORD size, DWORD *req);
+__declspec(dllimport) int __stdcall SetupDiDestroyDeviceInfoList(void *set);
+__declspec(dllimport) DWORD __stdcall CM_Disable_DevNode(DWORD devinst, DWORD flags);
+__declspec(dllimport) DWORD __stdcall CM_Enable_DevNode(DWORD devinst, DWORD flags);
+
+typedef struct {
+    DWORD cbSize;
+    u8 ClassGuid[16];
+    DWORD DevInst;
+    DWORD Reserved;
+} SP_DEVINFO_DATA;
+
+#define DIGCF_PRESENT 0x2
+#define DIGCF_ALLCLASSES 0x4
+#define SPDRP_DEVICEDESC 0x0
+#define SPDRP_FRIENDLYNAME 0xC
+#define CR_SUCCESS 0
 
 #define HKEY_LOCAL_MACHINE ((HKEY)0x80000002u)
 #define REG_BINARY 3
@@ -153,6 +193,15 @@ static int str_eq(const char *a, const char *b) {
     return *a == *b;
 }
 static u32 str_len(const char *s) { u32 n = 0; while (s[n]) n++; return n; }
+static int str_contains(const char *hay, const char *needle) {
+    if (!*needle) return 1;
+    for (u32 i = 0; hay[i]; i++) {
+        u32 j = 0;
+        while (needle[j] && hay[i + j] == needle[j]) j++;
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
 static u32 parse_u32(const char *s, int *ok) {
     u32 v = 0; int any = 0;
     while (*s == ' ' || *s == '\t') s++;
@@ -392,67 +441,192 @@ static void encode_data3(const u8 *raw, u8 *out) {
     out[0x0C] = (u8)(s & 0xFFu);
 }
 
+#define MAX_WORKERS 64
+static volatile LONG g_found = 0;
+static u32 g_threads = 1;
+
+typedef struct {
+    u32 tid;
+    u32 nthreads;
+    u32 max_iter;
+    u32 min_days;
+    u32 min_rem;
+    const u8 *base;
+    u64 now;
+    u32 tries;
+    int found;
+    u32 iters;
+    u32 allowed_days;
+    u32 remaining_days;
+    u32 elapsed_days;
+    u32 expected_status;
+    u8 scode[16];
+    u8 data3[184];
+    u8 raw[184];
+} WORKER_CTX;
+
+/* seed is a 128-byte little-endian unsigned integer; add a small u32 with carry. */
+static void seed_add_small(u8 *seed, u32 v) {
+    u32 i = 0;
+    while (v && i < 128) {
+        u32 s = (u32)seed[i] + (v & 0xFFu);
+        seed[i] = (u8)s;
+        v = (v >> 8) + (s >> 8);
+        i++;
+    }
+}
+
+/* One worker tests seeds base + tid, base + tid + N, base + tid + 2N, ...
+ * All workers together visit consecutive seeds once, with no overlap. */
+static DWORD __stdcall search_worker(void *param) {
+    WORKER_CTX *w = (WORKER_CTX*)param;
+    u8 seed[128], cand[128], blk[16], raw[184], data3[184];
+
+    mem_copy(seed, w->base, 128);
+    seed_add_small(seed, w->tid);
+
+    for (u32 it = 1; it <= w->max_iter; it++) {
+        if (g_found) break;
+        w->tries++;
+        pow17(cand, seed);
+        int ok = 0;
+        if (cand[0] == g_prefix) {
+            u32 days = (u32)cand[2] | ((u32)cand[3] << 8);
+            if (days >= w->min_days) {
+                u64 issue = (u64)rd32(cand + 4) | ((u64)rd32(cand + 8) << 32);
+                u32 ed = elapsed_days_from(issue, w->now);
+                if (ed != 0xFFFFFFFFu && ed < days) {
+                    u32 rem = days - ed;
+                    if (rem >= w->min_rem) {
+                        int blk_ok = 1;
+                        if (g_permanent) {
+                            int tries = 0;
+                            do {
+                                random_bytes(blk, 16);
+                                blk[3] = cand[1];
+                                blk[7] = cand[12];
+                                blk[11] = cand[13];
+                                blk[15] = cand[14];
+                                tries++;
+                            } while (blacklisted(blk) && tries < 16);
+                            if (blacklisted(blk)) blk_ok = 0;
+                        } else {
+                            mem_copy(blk, CONST16, 16);
+                        }
+                        if (blk_ok) {
+                            mem_zero(raw, 184);
+                            raw[0x00] = 0xB8;
+                            mem_copy(raw + 4, cand + 4, 8);
+                            raw[0x0E] = g_flag;
+                            raw[0x10] = cand[2];
+                            raw[0x11] = cand[3];
+                            raw[0x16] = 0x06;              /* Server edition marker needed by rxprd */
+                            raw[0x17] = 0x00;
+                            mem_copy(raw + 0x18, blk, 16);
+                            mem_copy(raw + 0x28, cand, 16);
+                            mem_copy(raw + 0x38, seed, 128);
+                            u32 s = 0;
+                            for (u32 i = 0; i < 0xAB; i++) s += raw[0x0D + i];
+                            raw[0x0C] = (u8)(s & 0xFFu);
+                            encode_data3(raw, data3);
+                            if (InterlockedCompareExchange(&g_found, 1, 0) == 0) {
+                                w->found = 1;
+                                w->iters = it;
+                                w->allowed_days = days;
+                                w->remaining_days = rem;
+                                w->elapsed_days = ed;
+                                w->expected_status = (g_permanent ? 0x90000000u : 0u) | rem;
+                                mem_copy(w->scode, cand, 16);
+                                mem_copy(w->data3, data3, 184);
+                                mem_copy(w->raw, raw, 184);
+                            }
+                            ok = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (ok) break;
+        seed_add_small(seed, w->nthreads);
+    }
+    return 0;
+}
+
 static int generate_license(u32 max_iter, u32 min_days, u32 min_rem) {
     u8 ft[8];
     u64 now;
-    u8 seed[128], cand[128], blk[16];
+    u8 base[128];
 
     GetSystemTimeAsFileTime(ft);
     now = (u64)rd32(ft) | ((u64)rd32(ft + 4) << 32);
 
-    for (u32 it = 1; it <= max_iter; it++) {
-        random_bytes(seed, 128);
-        seed[127] &= 7;
-        pow17(cand, seed);
-        if (cand[0] != g_prefix) continue;
-        u32 days = (u32)cand[2] | ((u32)cand[3] << 8);
-        if (days < min_days) continue;
-        u64 issue = (u64)rd32(cand + 4) | ((u64)rd32(cand + 8) << 32);
-        u32 ed = elapsed_days_from(issue, now);
-        if (ed == 0xFFFFFFFFu || ed >= days) continue;
-        u32 rem = days - ed;
-        if (rem < min_rem) continue;
-
-        if (g_permanent) {
-            int tries = 0;
-            do {
-                random_bytes(blk, 16);
-                blk[3] = cand[1];
-                blk[7] = cand[12];
-                blk[11] = cand[13];
-                blk[15] = cand[14];
-                tries++;
-            } while (blacklisted(blk) && tries < 16);
-            if (blacklisted(blk)) continue;
-        } else {
-            mem_copy(blk, CONST16, 16);
-        }
-
-        mem_zero(g_raw, 184);
-        g_raw[0x00] = 0xB8;
-        mem_copy(g_raw + 4, cand + 4, 8);
-        g_raw[0x0E] = g_flag;
-        g_raw[0x10] = cand[2];
-        g_raw[0x11] = cand[3];
-        g_raw[0x16] = 0x06;              /* Server edition marker needed by rxprd */
-        g_raw[0x17] = 0x00;
-        mem_copy(g_raw + 0x18, blk, 16);
-        mem_copy(g_raw + 0x28, cand, 16);
-        mem_copy(g_raw + 0x38, seed, 128);
-        u32 s = 0;
-        for (u32 i = 0; i < 0xAB; i++) s += g_raw[0x0D + i];
-        g_raw[0x0C] = (u8)(s & 0xFFu);
-
-        encode_data3(g_raw, g_data3);
-        mem_copy(g_scode, cand, 16);
-        g_allowed_days = days;
-        g_remaining_days = rem;
-        g_elapsed_days = ed;
-        g_iters = it;
-        g_expected_status = (g_permanent ? 0x90000000u : 0u) | rem;
-        return 1;
+    /* One system-random base seed per run; workers partition base + tid + k*N. */
+    if (!SystemFunction036(base, 128)) {
+        for (u32 i = 0; i < 128; i++) base[i] = (u8)xr32();
     }
-    return 0;
+    base[127] &= 7;
+
+    SYSTEM_INFO si;
+    mem_zero(&si, sizeof(si));
+    GetSystemInfo(&si);
+    u32 nthreads = si.dwNumberOfProcessors;
+    if (nthreads < 1) nthreads = 1;
+    if (nthreads > MAX_WORKERS) nthreads = MAX_WORKERS;
+
+    static WORKER_CTX ctx[MAX_WORKERS];
+    static HANDLE handles[MAX_WORKERS];
+    mem_zero(ctx, sizeof(ctx));
+    g_found = 0;
+    for (u32 i = 0; i < nthreads; i++) {
+        ctx[i].tid = i;
+        ctx[i].nthreads = nthreads;
+        ctx[i].max_iter = max_iter;
+        ctx[i].min_days = min_days;
+        ctx[i].min_rem = min_rem;
+        ctx[i].base = base;
+        ctx[i].now = now;
+    }
+    u32 created = 0;
+    for (u32 i = 0; i < nthreads; i++) {
+        DWORD th = 0;
+        HANDLE h = CreateThread(NULL, 0, search_worker, &ctx[i], 0, &th);
+        if (h) {
+            handles[created++] = h;
+        } else {
+            out_str("WARN: CreateThread failed tid="); out_dec(i);
+            out_str(" code="); out_dec(GetLastError()); out_str("\r\n");
+        }
+    }
+    if (created == 0) {
+        ctx[0].tid = 0;
+        ctx[0].nthreads = 1;
+        search_worker(&ctx[0]);
+        nthreads = 1;
+    } else {
+        for (u32 i = 0; i < created; i++) {
+            WaitForSingleObject(handles[i], 0xFFFFFFFFu);
+            CloseHandle(handles[i]);
+        }
+    }
+
+    int win = -1;
+    u32 total = 0;
+    for (u32 i = 0; i < nthreads; i++) {
+        total += ctx[i].tries;
+        if (ctx[i].found) win = (int)i;
+    }
+    g_threads = nthreads;
+    g_iters = total;
+    if (win < 0) return 0;
+    WORKER_CTX *w = &ctx[win];
+    mem_copy(g_scode, w->scode, 16);
+    mem_copy(g_data3, w->data3, 184);
+    mem_copy(g_raw, w->raw, 184);
+    g_allowed_days = w->allowed_days;
+    g_remaining_days = w->remaining_days;
+    g_elapsed_days = w->elapsed_days;
+    g_expected_status = w->expected_status;
+    return 1;
 }
 
 /* ---------- file output ---------- */
@@ -560,6 +734,38 @@ static int status_is_valid(u32 v) {
     return v > 0u && v <= 65535u;
 }
 
+/* Find the Primo Ramdisk root PnP device and ask Configuration Manager to
+ * disable (stop) or enable (restart) it.  This is the same operation as
+ * Device Manager's Disable/Enable device and works without a reboot. */
+static DWORD pnp_set_state(int enable, u32 *out_inst) {
+    void *set = SetupDiGetClassDevsA(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (set == NULL || set == (void*)(u32)-1) return 0xFFFFFFFFu;
+    DWORD result = 0xFFFFFFFFu;
+    for (DWORD idx = 0; ; idx++) {
+        SP_DEVINFO_DATA di;
+        mem_zero(&di, sizeof(di));
+        di.cbSize = sizeof(di);
+        if (!SetupDiEnumDeviceInfo(set, idx, &di)) break;
+        u8 name[512];
+        DWORD type = 0, req = 0;
+        name[0] = 0;
+        if (!SetupDiGetDeviceRegistryPropertyA(set, &di, SPDRP_FRIENDLYNAME, &type, name, sizeof(name) - 1, &req)) {
+            name[0] = 0;
+            if (!SetupDiGetDeviceRegistryPropertyA(set, &di, SPDRP_DEVICEDESC, &type, name, sizeof(name) - 1, &req)) {
+                name[0] = 0;
+            }
+        }
+        name[sizeof(name) - 1] = 0;
+        if (str_contains((const char*)name, "Primo Ramdisk") || str_contains((const char*)name, "FancyRd")) {
+            if (out_inst) *out_inst = di.DevInst;
+            result = enable ? CM_Enable_DevNode(di.DevInst, 0) : CM_Disable_DevNode(di.DevInst, 0);
+            break;
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return result;
+}
+
 /* Full flow: disable service -> stop service -> write license -> restore start type
  * -> start service -> query Info -> print reboot notice. */
 static u32 install_full_flow(void) {
@@ -643,10 +849,12 @@ static u32 install_full_flow(void) {
         out_str("STEP4 SERVICE_START_TYPE_RESTORED="); out_dec(orig_start); out_str("\r\n");
     }
 
-    /* 5. Start the service to let the driver verify the license immediately.
-     *    If the driver does not support SCM stop (common for boot filter drivers),
-     *    it is still running with the old in-memory license; the new registry
-     *    license will be picked up on the next boot. */
+    /* 5. Bring the driver up again so it reads the new license.
+     *    If SCM stop worked, StartService is enough.  Boot filter drivers reject
+     *    SCM stop (1052), so use the device's PnP disable/enable cycle, which is
+     *    the same as Device Manager's Disable/Enable device.  A reboot remains
+     *    the fallback when PnP control fails. */
+    int fresh_load = 0;
     mem_zero(&st, sizeof(st));
     qok = QueryServiceStatus(svc, &st);
     state = qok ? st.dwCurrentState : 0;
@@ -667,38 +875,71 @@ static u32 install_full_flow(void) {
                 if (state == SERVICE_RUNNING) break;
             }
         }
+        fresh_load = (state == SERVICE_RUNNING);
+        if (fresh_load) out_str("STEP5 SERVICE_STARTED ok\r\n");
     } else {
-        out_str("STEP5 SKIP_START driver_was_not_stopped state="); out_dec(state);
-        out_str(" reboot_required=1\r\n");
+        out_str("STEP5 STOP_UNSUPPORTED state="); out_dec(state);
+        out_str(" action=pnp-reload\r\n");
+        u32 devinst = 0;
+        DWORD cr1 = pnp_set_state(0, &devinst);
+        out_str("STEP5A PNP_DISABLE cr="); out_dec(cr1); out_str("\r\n");
+        if (cr1 == CR_SUCCESS) {
+            for (int i = 0; i < 20; i++) {
+                Sleep(500);
+                mem_zero(&st, sizeof(st));
+                if (QueryServiceStatus(svc, &st)) state = st.dwCurrentState;
+                if (state == SERVICE_STOPPED) break;
+            }
+            out_str("STEP5B PNP_STOPPED state="); out_dec(state); out_str("\r\n");
+            DWORD cr2 = pnp_set_state(1, &devinst);
+            out_str("STEP5C PNP_ENABLE cr="); out_dec(cr2); out_str("\r\n");
+            if (cr2 == CR_SUCCESS) {
+                for (int i = 0; i < 40; i++) {
+                    Sleep(500);
+                    mem_zero(&st, sizeof(st));
+                    if (QueryServiceStatus(svc, &st)) state = st.dwCurrentState;
+                    if (state == SERVICE_RUNNING) break;
+                }
+            }
+        }
+        fresh_load = (state == SERVICE_RUNNING);
+        if (fresh_load) {
+            out_str("STEP5 PNP_RELOAD_RUNNING ok\r\n");
+        } else {
+            out_str("STEP5 PNP_RELOAD_FAILED state="); out_dec(state);
+            out_str(" reboot_required=1\r\n");
+        }
     }
     out_str("SERVICE_FINAL_STATE="); out_dec(state); out_str("\r\n");
 
     /* 6. Query the registration result (Info value written by the driver after load). */
     u32 info = 0;
     int has_info = 0;
-    int polls = stop_ok ? 12 : 1;
+    int polls = fresh_load ? 12 : 1;
     for (int i = 0; i < polls; i++) {
         if (read_info_dword(&info)) {
             has_info = 1;
-            if (stop_ok && status_is_valid(info)) break;
+            if (fresh_load && status_is_valid(info)) break;
         }
         if (i + 1 < polls) Sleep(500);
     }
     out_str("INFO_STATUS=");
     if (has_info) { out_str("0x"); out_hex32(info); } else out_str("<absent>");
     out_str(" EXPECTED=0x"); out_hex32(g_expected_status);
-    if (stop_ok && has_info && status_is_valid(info)) {
+    int active_now = (fresh_load && state == SERVICE_RUNNING && has_info && status_is_valid(info));
+    if (active_now) {
         out_str(" QUERY_RESULT=OK\r\n");
     } else {
         out_str(" QUERY_RESULT=PENDING_REBOOT\r\n");
     }
 
-    if (stop_ok && state == SERVICE_RUNNING && has_info && status_is_valid(info)) {
+    if (active_now) {
         out_str("INSTALL_SUCCESS: license is active now (driver RUNNING).\r\n");
+        out_str("NO_REBOOT_REQUIRED: activation completed online.\r\n");
     } else {
         out_str("INSTALL_WRITTEN: license was written; driver will apply it on next boot.\r\n");
+        out_str("PLEASE RESTART WINDOWS to finish activation cleanly.\r\n");
     }
-    out_str("PLEASE RESTART WINDOWS to finish activation cleanly.\r\n");
     out_flush();
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
@@ -733,7 +974,7 @@ static u32 run(void) {
     int do_install = 1;
     int show_help = 0;
     g_permanent = 1;
-    u32 max_iter = 10000000u;
+    u32 max_iter = 99999999u;
     u32 min_days = 60000u, min_rem = 45000u;
     int set_min_days = 0, set_min_rem = 0;
 
@@ -755,7 +996,7 @@ static u32 run(void) {
             int ok = 0; u32 v = 0;
             if (next_arg(&p, tok, sizeof(tok))) v = parse_u32(tok, &ok);
             if (!ok || v == 0) { out_str("ERROR: bad --max-iter\r\n"); out_flush(); return 1; }
-            max_iter = v > 50000000u ? 50000000u : v;
+            max_iter = v > 99999999u ? 99999999u : v;
         } else if (str_eq(tok, "--min-days")) {
             int ok = 0; u32 v = 0;
             if (next_arg(&p, tok, sizeof(tok))) v = parse_u32(tok, &ok);
@@ -780,7 +1021,7 @@ static u32 run(void) {
         out_str("  PrimoRamdisk6.6_RegGen_x86.exe --gen [DIR]    only write scode.bin/data3.bin/data3_raw.bin/lic.txt\r\n");
         out_str("Options:\r\n");
         out_str("  --mode permanent|term   license mode (default permanent)\r\n");
-        out_str("  --max-iter N            candidate search limit (default 10000000)\r\n");
+        out_str("  --max-iter N            candidate search limit (default 99999999, max 99999999)\r\n");
         out_str("  --min-days N            minimum allowed days (default 60000 permanent)\r\n");
         out_str("  --min-rem N             minimum remaining days (default 45000 permanent)\r\n");
         out_str("Registry: HKLM\\SYSTEM\\CurrentControlSet\\Services\\FancyRd\\Parameters (Data3, Scode; delete Info)\r\n");
@@ -810,6 +1051,7 @@ static u32 run(void) {
     out_str(" iterations="); out_dec(g_iters);
     out_str(" allowed_days="); out_dec(g_allowed_days);
     out_str(" remaining_days="); out_dec(g_remaining_days);
+    out_str("\r\nThreads="); out_dec(g_threads);
     out_str("\r\nFlag=0x"); out_hex(&g_flag, 1);
     out_str("\r\nScode="); out_hex(g_scode, 16);
     out_str("\r\nData3="); out_hex(g_data3, 184);
