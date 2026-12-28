@@ -1,0 +1,118 @@
+name: romex-rd-mt-v2-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rd-mt-gen:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Multi-thread generator benchmark and verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path (Get-Location) 'tools\PrimoRamdisk6.6_RegGen_x86.exe'
+          $cpu = [Environment]::ProcessorCount
+          $wantThreads = [Math]::Min([Math]::Max($cpu, 1), 64)
+          Write-Host "CPU_COUNT=$cpu WANT_THREADS=$wantThreads"
+          & $exe --help | ForEach-Object { Write-Host "HELP: $_" }
+          for ($r = 0; $r -lt 3; $r++) {
+            $dest = Join-Path $env:RUNNER_TEMP ("rdgen_" + $r)
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $out = & $exe --gen $dest 2>&1
+            $code = $LASTEXITCODE
+            $sw.Stop()
+            $text = ($out | Out-String)
+            $out | ForEach-Object { Write-Host $_ }
+            Write-Host "GEN_RUN=$r EXIT=$code ELAPSED_MS=$($sw.ElapsedMilliseconds)"
+            if ($code -ne 0) { throw "gen run $r exit $code" }
+            $mi = [regex]::Match($text, 'iterations=(\d+) allowed_days=(\d+) remaining_days=(\d+)')
+            $mt = [regex]::Match($text, 'Threads=(\d+)')
+            if (-not $mi.Success) { throw 'missing iterations line' }
+            if (-not $mt.Success) { throw 'missing Threads line' }
+            $threads = [int]$mt.Groups[1].Value
+            $iters = [int64]$mi.Groups[1].Value
+            Write-Host "GEN_RUN=$r THREADS=$threads ITERS=$iters"
+            if ($threads -ne $wantThreads) { throw "threads mismatch: got $threads want $wantThreads" }
+            if ($iters -le 0 -or $iters -ge 99999999) { throw "unexpected iters $iters" }
+            $env:PYTHONPATH = (Join-Path (Get-Location) 'tools')
+            & python tools\verify_ramdisk_license.py $dest
+            if ($LASTEXITCODE -ne 0) { throw 'verify_ramdisk_license failed' }
+          }
+          Write-Host 'RD_MT_GEN_OK'
+          exit 0
+
+  rd-mt-install:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Primo Ramdisk then auto PnP re-register with new EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\FancyRd\Parameters'
+          $dir = Join-Path $env:RUNNER_TEMP 'prdmt'; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $setup = Join-Path $dir 'PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          & curl.exe -sS -L --fail --connect-timeout 20 --max-time 300 --retry 3 -A 'Mozilla/5.0' -o $setup 'https://www.romexsoftware.com/download/primo-ramdisk/PrimoRamdisk_Srv_Mui_Setup_6.6.0.exe'
+          $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-') -Wait -PassThru
+          Write-Host "INSTALL_EXIT=$($p.ExitCode)"; Start-Sleep -Seconds 4
+          function Get-InfoHex {
+            $k = Get-ItemProperty $key -ErrorAction SilentlyContinue
+            if ($null -eq $k -or $null -eq $k.Info) { return '<absent>' }
+            $iv = [int64]$k.Info; if ($iv -lt 0) { $iv += 4294967296 }
+            return ('0x{0:x8}' -f $iv)
+          }
+          $rx = Get-ChildItem 'C:\Program Files\Primo Ramdisk','C:\Program Files','C:\Program Files (x86)' -Recurse -Filter 'rxprd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          function Invoke-Rxprd([string]$tag) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $rx.FullName; $psi.Arguments = 'ver'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $rp = [System.Diagnostics.Process]::Start($psi)
+            try { $rp.StandardInput.WriteLine('Y'); $rp.StandardInput.WriteLine('Y'); $rp.StandardInput.Close() } catch {}
+            $so = $rp.StandardOutput.ReadToEnd(); $se = $rp.StandardError.ReadToEnd(); $rp.WaitForExit(20000) | Out-Null
+            Write-Host ("RXPRD[$tag] EXIT=$($rp.ExitCode) OUT=" + (($so -replace "`r?`n", ' | ').Trim()) + " ERR=" + (($se -replace "`r?`n", ' | ').Trim()))
+            return $so
+          }
+          & sc.exe query FancyRd 2>&1 | ForEach-Object { Write-Host "BEFORE $_" }
+          Write-Host "BEFORE_INFO=$(Get-InfoHex)"
+          $before = Invoke-Rxprd 'before'
+          $exe = Join-Path (Get-Location) 'tools\PrimoRamdisk6.6_RegGen_x86.exe'
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $out = & $exe --install 2>&1
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          $text = ($out | Out-String)
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "REGEN_EXIT=$code ELAPSED_MS=$($sw.ElapsedMilliseconds)"
+          if ($code -ne 0) { throw "RegGen exit $code" }
+          if ($text -notmatch 'STOP_UNSUPPORTED state=4 action=pnp-reload') { throw 'did not enter PnP reload path' }
+          if ($text -notmatch 'STEP5A PNP_DISABLE cr=0') { throw 'PNP_DISABLE failed' }
+          if ($text -notmatch 'STEP5B PNP_STOPPED state=1') { throw 'PnP did not stop driver' }
+          if ($text -notmatch 'STEP5C PNP_ENABLE cr=0') { throw 'PNP_ENABLE failed' }
+          if ($text -notmatch 'STEP5 PNP_RELOAD_RUNNING ok') { throw 'PnP reload not running' }
+          if ($text -notmatch 'QUERY_RESULT=OK') { throw 'QUERY_RESULT not OK' }
+          if ($text -notmatch 'INSTALL_SUCCESS') { throw 'no INSTALL_SUCCESS' }
+          if ($text -notmatch 'NO_REBOOT_REQUIRED') { throw 'no NO_REBOOT_REQUIRED' }
+          $me = [regex]::Match($text, 'Expected Info status=(0x[0-9a-f]{8})')
+          $mi = [regex]::Match($text, 'INFO_STATUS=(0x[0-9a-f]{8}) EXPECTED=(0x[0-9a-f]{8})')
+          if (-not $me.Success -or -not $mi.Success) { throw 'missing expected/info status' }
+          $expected = $me.Groups[1].Value
+          $info = $mi.Groups[1].Value
+          Write-Host "EXPECTED=$expected INFO=$info NOW=$(Get-InfoHex)"
+          if ($expected -ne $info) { throw "Info mismatch: $info vs $expected" }
+          if ((Get-InfoHex) -ne $expected) { throw 'registry Info does not match expected after reload' }
+          $svc = Get-Service FancyRd
+          Write-Host "SERVICE_STATUS=$($svc.Status)"
+          if ($svc.Status -ne 'Running') { throw 'FancyRd not running' }
+          $after = Invoke-Rxprd 'after'
+          if ($after -notmatch 'subscription is activated') { throw 'rxprd says not activated' }
+          if ($after -notmatch 'Valid until') { throw 'rxprd missing validity date' }
+          Write-Host 'RD_MT_V2_INSTALL_OK'
+          exit 0
