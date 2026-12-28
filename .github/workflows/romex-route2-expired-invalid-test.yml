@@ -28,10 +28,11 @@ jobs:
           Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
           Start-Sleep -Seconds 3
           foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          New-Item -Path $key -Force | Out-Null
           $scode = [Convert]::FromHexString('58dece367324ee55ee0a40004d18a039')
           $data3 = [Convert]::FromHexString('b8000000268e4b0f899a6a438601ba1ddece2cab53093015848431413cf58aa03aa14283cd6eea458c9e72e9fedd70881e7acc8b20c1ceac7545bb15ea24a47132a42f8928afdc57578ca7b39df8b5c1b550b1cd6ee697ee7c7c761e46f011bf1718020da86027c3dd94621fbbb189ec17e49a368d450afec31fd563d34641f8ae26c5b79b4e2db4ffc84f951e60256d536a5489ee81e81494b93bb59eaf7462ee52bc7bd8230798bec2a55c31e29c7bc2a1b338903ad573')
-          Set-ItemProperty -Path $key -Name 'Scode' -Value $scode -Type Binary -Force
-          Set-ItemProperty -Path $key -Name 'Data3' -Value $data3 -Type Binary -Force
+          New-ItemProperty -Path $key -Name 'Scode' -Value $scode -PropertyType Binary -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'Data3' -Value $data3 -PropertyType Binary -Force | Out-Null
           Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
           Write-Host 'EXPIRED_LICENSE_SEEDED'
           & sc.exe start FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
@@ -105,11 +106,12 @@ jobs:
           Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
           Start-Sleep -Seconds 3
           foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          New-Item -Path $key -Force | Out-Null
           $expected = (Get-Content 'artifacts\cache_expired\expected.txt' -Raw).Trim()
           $scode = [IO.File]::ReadAllBytes('artifacts\cache_expired\scode.bin')
           $data3 = [IO.File]::ReadAllBytes('artifacts\cache_expired\data3.bin')
-          Set-ItemProperty -Path $key -Name 'Scode' -Value $scode -Type Binary -Force
-          Set-ItemProperty -Path $key -Name 'Data3' -Value $data3 -Type Binary -Force
+          New-ItemProperty -Path $key -Name 'Scode' -Value $scode -PropertyType Binary -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'Data3' -Value $data3 -PropertyType Binary -Force | Out-Null
           Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
           & sc.exe start FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
           Start-Sleep -Seconds 5
@@ -151,10 +153,11 @@ jobs:
           Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
           Start-Sleep -Seconds 3
           foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          New-Item -Path $key -Force | Out-Null
           $scode = [byte[]]::new(16); for ($i=0; $i -lt 16; $i++) { $scode[$i] = 0xFF }
           $data3 = [byte[]]::new(184); for ($i=0; $i -lt 184; $i++) { $data3[$i] = 0xFF }
-          Set-ItemProperty -Path $key -Name 'Scode' -Value $scode -Type Binary -Force
-          Set-ItemProperty -Path $key -Name 'Data3' -Value $data3 -Type Binary -Force
+          New-ItemProperty -Path $key -Name 'Scode' -Value $scode -PropertyType Binary -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'Data3' -Value $data3 -PropertyType Binary -Force | Out-Null
           Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
           Write-Host 'INVALID_LICENSE_SEEDED'
           & sc.exe start FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
@@ -226,11 +229,12 @@ jobs:
           Get-Process -Name 'PrimoCache_Srv_Setup_4.4.1*' -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
           Start-Sleep -Seconds 3
           foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
+          New-Item -Path $key -Force | Out-Null
           $expected = (Get-Content 'artifacts\cache_invalid\expected.txt' -Raw).Trim()
           $scode = [IO.File]::ReadAllBytes('artifacts\cache_invalid\scode.bin')
           $data3 = [IO.File]::ReadAllBytes('artifacts\cache_invalid\data3.bin')
-          Set-ItemProperty -Path $key -Name 'Scode' -Value $scode -Type Binary -Force
-          Set-ItemProperty -Path $key -Name 'Data3' -Value $data3 -Type Binary -Force
+          New-ItemProperty -Path $key -Name 'Scode' -Value $scode -PropertyType Binary -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'Data3' -Value $data3 -PropertyType Binary -Force | Out-Null
           Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
           & sc.exe start FancyCcV 2>&1 | ForEach-Object { Write-Host $_ }
           Start-Sleep -Seconds 5
@@ -304,9 +308,10 @@ jobs:
             return $so
           }
           function Seed-License([string]$scodeHex, [string]$data3Hex) {
+            New-Item -Path $key -Force | Out-Null
             foreach ($n in @('Info','Data2','Scode','Data3')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue }
-            Set-ItemProperty -Path $key -Name 'Scode' -Value ([Convert]::FromHexString($scodeHex)) -Type Binary -Force
-            Set-ItemProperty -Path $key -Name 'Data3' -Value ([Convert]::FromHexString($data3Hex)) -Type Binary -Force
+            New-ItemProperty -Path $key -Name 'Scode' -Value ([Convert]::FromHexString($scodeHex)) -PropertyType Binary -Force | Out-Null
+            New-ItemProperty -Path $key -Name 'Data3' -Value ([Convert]::FromHexString($data3Hex)) -PropertyType Binary -Force | Out-Null
             Remove-ItemProperty -Path $key -Name 'Info' -ErrorAction SilentlyContinue
           }
 
