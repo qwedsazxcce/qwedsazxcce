@@ -103,7 +103,7 @@ jobs:
           Write-Host '=== files after patch ==='
           $expected = @{
             'FineReader.exe' = '97450cf94edeb28dda36e6638fc91d54'
-            'productlicensing.dll' = '7b7e30fd30110f35dec2611effdc4997'
+            'productlicensing.dll' = 'fe12820b76f6b56b9fc4c31c3a1ef677'
             'finereaderocr.exe' = 'a60ebd1a93289652bcac95c028d642f6'
             'HotFolder.exe' = '062c9661e0ace14b6e285297164666a5'
             'comparator.exe' = '6017824049d8fbe51f57b56829050b5d'
