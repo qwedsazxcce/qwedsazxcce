@@ -152,10 +152,13 @@ jobs:
           Copy-Item (Join-Path $tmp 'dsm\dsm_020501\windows\64\TWAINDSM.dll') 'C:\Windows\System32\TWAINDSM.dll' -Force
           Copy-Item (Join-Path $tmp 'dsm\dsm_020501\windows\32\TWAINDSM.dll') 'C:\Windows\SysWOW64\TWAINDSM.dll' -Force
           Write-Host "TWAIN_DSM64=$((Get-Item 'C:\Windows\System32\TWAINDSM.dll').Length) TWAIN_DSM32=$((Get-Item 'C:\Windows\SysWOW64\TWAINDSM.dll').Length)"
-          Invoke-WebRequest -Uri 'https://github.com/yushulx/virtual-scanner/releases/download/v1.1.0/VirtualScannerSetup-1.1.0.exe' -OutFile (Join-Path $tmp 'setup.exe')
-          $p = Start-Process -FilePath (Join-Path $tmp 'setup.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
-          Write-Host "VIRTUAL_SCANNER_SETUP_EXIT=$($p.ExitCode)"
-          foreach ($d in @('C:\Windows\twain_64\sample2', 'C:\Windows\twain_32\sample2')) {
+          foreach ($arch in @('win32', 'x64')) {
+            $msi = Join-Path $tmp ("bntech_" + $arch + ".msi")
+            Invoke-WebRequest -Uri ("https://github.com/tandge/bntech_virtual_scanner/releases/download/v0.6/bntech_virtual_scanner_" + $arch + ".msi") -OutFile $msi
+            $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart' -Wait -PassThru
+            Write-Host "BNTECH_MSI_${arch}_EXIT=$($p.ExitCode)"
+          }
+          foreach ($d in @('C:\Windows\twain_32\bntech', 'C:\Windows\twain_64\bntech')) {
             if (Test-Path $d) { Write-Host "SCANNER_INSTALLED $d files=$((Get-ChildItem $d -File | ForEach-Object { $_.Name }) -join ',')" }
             else { Write-Host "SCANNER_DIR_MISSING $d" }
           }

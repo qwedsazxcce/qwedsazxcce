@@ -75,6 +75,12 @@ foreach ($imgDir in @('C:\Windows\twain_64\sample2\images', 'C:\Windows\twain_32
     Write-Host "SCANNER_IMAGE_DIR $imgDir files=$((Get-ChildItem $imgDir -File | ForEach-Object { $_.Name }) -join ',')"
   } else { Write-Host "SCANNER_IMAGE_DIR $imgDir missing" }
 }
+# BN Tech Virtual Scanner reads images from %APPDATA%\\bntech\\images
+$bnImg = Join-Path $env:APPDATA 'bntech\images'
+New-Item -ItemType Directory -Force -Path $bnImg | Out-Null
+Get-ChildItem $bnImg -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Copy-Item $scanPng (Join-Path $bnImg 'scan_test.png') -Force
+Write-Host "BNTECH_IMAGE_DIR $bnImg files=$((Get-ChildItem $bnImg -File | ForEach-Object { $_.Name }) -join ',')"
 Remove-Item (Join-Path $env:LOCALAPPDATA 'VirtualScanner\info.json') -Force -ErrorAction SilentlyContinue
 Remove-Item 'C:\Windows\twain_64\sample2\images\info.json' -Force -ErrorAction SilentlyContinue
 Remove-Item 'C:\Windows\twain_32\sample2\images\info.json' -Force -ErrorAction SilentlyContinue
@@ -114,7 +120,7 @@ function Try-ClickScanButton() {
   return $false
 }
 
-$candidates = @('Windows Virtual Scanner', 'SAMPLE Data Source', 'SampleDS01', 'TWAIN Sample DS')
+$candidates = @('BN Tech Virtual Scanner', 'Windows Virtual Scanner', 'SAMPLE Data Source', 'SampleDS01')
 $passed = $false
 $lastText = ''
 $idx = 0
@@ -122,7 +128,14 @@ foreach ($src in $candidates) {
   $idx++
   $out = Join-Path $outDir ("scanner_out_{0}.txt" -f $idx)
   Remove-Item -Force $out -ErrorAction SilentlyContinue
-  Remove-Item (Join-Path $env:LOCALAPPDATA 'VirtualScanner\info.json') -Force -ErrorAction SilentlyContinue
+  # BN Tech Virtual Scanner reads images from %APPDATA%\\bntech\\images
+$bnImg = Join-Path $env:APPDATA 'bntech\images'
+New-Item -ItemType Directory -Force -Path $bnImg | Out-Null
+Get-ChildItem $bnImg -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Copy-Item $scanPng (Join-Path $bnImg 'scan_test.png') -Force
+Write-Host "BNTECH_IMAGE_DIR $bnImg files=$((Get-ChildItem $bnImg -File | ForEach-Object { $_.Name }) -join ',')"
+Remove-Item (Join-Path $env:LOCALAPPDATA 'VirtualScanner\info.json') -Force -ErrorAction SilentlyContinue
+  Remove-Item (Join-Path $env:APPDATA 'bntech\images\info.json') -Force -ErrorAction SilentlyContinue
   $argStr = "/scan `"$src`" /lang English /out `"$out`""
   Write-Host "SCAN_ATTEMPT[$idx] source=[$src] args=$argStr"
   $p = Start-Process -FilePath $ocr -ArgumentList $argStr -PassThru
