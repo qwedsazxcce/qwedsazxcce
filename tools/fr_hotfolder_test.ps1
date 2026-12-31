@@ -1,4 +1,4 @@
-$ErrorActionPreference='Continue'
+﻿$ErrorActionPreference='Continue'
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
@@ -19,6 +19,8 @@ public class W11 {
  [DllImport("user32.dll")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,UIntPtr e);
  public static IntPtr Find(uint pid,string part){ IntPtr found=IntPtr.Zero; EnumWindows(delegate(IntPtr h, IntPtr l){ uint p; GetWindowThreadProcessId(h,out p); if((pid==0||p==pid)&&IsWindowVisible(h)){ StringBuilder s=new StringBuilder(512); GetWindowText(h,s,512); if(s.ToString().IndexOf(part,StringComparison.OrdinalIgnoreCase)>=0){ found=h; return false; } } return true; }, IntPtr.Zero); return found; }
  public static void Click(int x,int y){ SetCursorPos(x,y); System.Threading.Thread.Sleep(180); mouse_event(2,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(70); mouse_event(4,0,0,0,UIntPtr.Zero); }
+ [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+ public static int CloseWindows(string part){ int n=0; EnumWindows(delegate(IntPtr h, IntPtr l){ if(IsWindowVisible(h)){ StringBuilder s=new StringBuilder(512); GetWindowText(h,s,512); if(s.ToString().IndexOf(part,StringComparison.OrdinalIgnoreCase)>=0){ PostMessage(h,0x0010,IntPtr.Zero,IntPtr.Zero); n++; } } return true; }, IntPtr.Zero); return n; }
 }
 "@
 
@@ -117,6 +119,7 @@ try {
   SetEditByTop $rootEl 416 $outDir 'OUTPUT_FOLDER' | Out-Null; Start-Sleep -Milliseconds 400
   SetEditByTop $rootEl 489 'HFResult' 'FILE_NAME' | Out-Null; Start-Sleep -Milliseconds 500
   Shot 'hf_config.png' | Out-Null
+  $toast=[W11]::CloseWindows('Startup App Notification'); Write-Host "TOAST_CLOSED=$toast"; Start-Sleep -Milliseconds 800
   if(-not (ClickName $rootEl 'Create Task')){ Write-Host 'CLICK CreateTask by coords'; [W11]::Click(765,626) }
   Start-Sleep -Seconds 3
   Shot 'hf_created.png' | Out-Null
