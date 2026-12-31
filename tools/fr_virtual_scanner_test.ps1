@@ -75,11 +75,15 @@ Write-Host "DS64_EXISTS=$(Test-Path 'C:\Windows\twain_64\sample2\TWAINDS_Sample6
 
 # Generate a readable sample image and place it into the virtual scanner image folders
 $scanPng = Join-Path $outDir 'scan_test.png'
-$bmp = New-Object System.Drawing.Bitmap 1600, 480
+# US Letter aspect (850x1100) so BN Tech default Letter/stretch page mode does not distort text
+$bmp = New-Object System.Drawing.Bitmap 850, 1100
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.Clear([System.Drawing.Color]::White)
-$font = New-Object System.Drawing.Font('Arial', 44, [System.Drawing.FontStyle]::Bold)
-$g.DrawString('VIRTUAL SCANNER TEST 2026', $font, [System.Drawing.Brushes]::Black, 30, 90)
+$font = New-Object System.Drawing.Font('Arial', 54, [System.Drawing.FontStyle]::Bold)
+$g.DrawString('VIRTUAL SCANNER', $font, [System.Drawing.Brushes]::Black, 50, 150)
+$g.DrawString('TEST 2026', $font, [System.Drawing.Brushes]::Black, 50, 240)
+$font2 = New-Object System.Drawing.Font('Arial', 34, [System.Drawing.FontStyle]::Regular)
+$g.DrawString('OCR SCAN PAGE OK', $font2, [System.Drawing.Brushes]::Black, 50, 340)
 $g.Dispose(); $bmp.Save($scanPng, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
 Write-Host "SCAN_TEST_IMAGE=$scanPng size=$((Get-Item $scanPng).Length)"
 
@@ -197,16 +201,17 @@ Remove-Item (Join-Path $env:LOCALAPPDATA 'VirtualScanner\info.json') -Force -Err
   Write-Host "SCAN_ATTEMPT[$idx] source=[$src] args=$argStr"
   $p = Start-Process -FilePath $ocr -ArgumentList $argStr -PassThru
   $clicked = $false
+  $clickCount = 0
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   while (-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 75) {
-    Start-Sleep -Milliseconds 500
-    if (-not $clicked -and $sw.Elapsed.TotalSeconds -ge 1) {
-      if (Try-ClickStopScanning) { $clicked = $true }
-      elseif (Try-ClickScanButton -or (Try-TriggerBnTechScan)) { $clicked = $true }
-      elseif ($sw.Elapsed.TotalSeconds -ge 3) {
-        [SC32]::ClickAt(598, 430)
-        Write-Host "FALLBACK_STOP_SCANNING_CLICK 598,430 at=$([math]::Round($sw.Elapsed.TotalSeconds,1))s"
-        $clicked = $true
+    Start-Sleep -Milliseconds 300
+    if ($sw.Elapsed.TotalSeconds -ge 3 -and $clickCount -lt 2 -and ($clickCount -eq 0 -or $sw.Elapsed.TotalSeconds -ge 7)) {
+      [SC32]::ClickAt(598, 430)
+      $clickCount++
+      $clicked = $true
+      Write-Host "STOP_SCANNING_CLICK_$clickCount 598,430 at=$([math]::Round($sw.Elapsed.TotalSeconds,1))s"
+      if ($clickCount -eq 1) {
+        if (Try-ClickStopScanning) { Write-Host 'STOP_SCANNING_UIA_AVAILABLE' }
       }
     }
   }
