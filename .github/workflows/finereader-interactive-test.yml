@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   interactive-agent:
@@ -13,6 +13,24 @@ jobs:
     steps:
       - name: Checkout tools
         uses: actions/checkout@v4
+
+      - name: Download installer from draft release asset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'fr_test'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'ABBYY_FineReader_PDF_16.26.12036.0.exe'
+          $assetId = '973099449'
+          $url = "https://api.github.com/repos/${{ github.repository }}/releases/assets/$assetId"
+          Write-Host "Downloading asset $assetId ..."
+          & curl.exe -sS -L --fail --connect-timeout 30 --max-time 1800 --retry 3 -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" -o $exe $url
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          $fi = Get-Item $exe
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          Write-Host "INSTALLER_OK size=$($fi.Length) sha256=$h"
+          if ($fi.Length -ne 1899844824) { throw "unexpected size $($fi.Length)" }
+          if ($h -ne '0293f38746dd27c1ef824f2be7513b71f33c9e8ddd75952f40eb64688ed85150') { throw "unexpected hash $h" }
 
       - name: Start GitHub Relay Agent
         shell: pwsh
