@@ -89,12 +89,14 @@ jobs:
           New-Item -ItemType Directory -Force $out | Out-Null
           $patcher = Join-Path $env:GITHUB_WORKSPACE 'tools\FineReaderPatch_12.64.exe'
           $checkLog = Join-Path $out 'fr_check.log'
-          $p1 = Start-Process -FilePath $patcher -ArgumentList @('--cli','--dir',$dir,'--check','--log',$checkLog) -Wait -PassThru -WindowStyle Hidden
+          $arg1 = "--cli --dir `"$dir`" --check --log `"$checkLog`""
+          $p1 = Start-Process -FilePath $patcher -ArgumentList $arg1 -Wait -PassThru -WindowStyle Hidden
           Write-Host "CHECK_EXIT=$($p1.ExitCode)"
           if (Test-Path $checkLog) { Get-Content $checkLog -Raw }
           if ($p1.ExitCode -ne 0) { throw 'patcher check failed' }
           $patchLog = Join-Path $out 'fr_patch.log'
-          $p2 = Start-Process -FilePath $patcher -ArgumentList @('--cli','--dir',$dir,'--patch','--log',$patchLog) -Wait -PassThru -WindowStyle Hidden
+          $arg2 = "--cli --dir `"$dir`" --patch --log `"$patchLog`""
+          $p2 = Start-Process -FilePath $patcher -ArgumentList $arg2 -Wait -PassThru -WindowStyle Hidden
           Write-Host "PATCH_EXIT=$($p2.ExitCode)"
           if (Test-Path $patchLog) { Get-Content $patchLog -Raw }
           if ($p2.ExitCode -ne 0) { throw 'patcher patch failed' }

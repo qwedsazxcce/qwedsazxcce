@@ -1,0 +1,29 @@
+name: finereader-interactive-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  interactive-agent:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Start GitHub Relay Agent
+        shell: pwsh
+        env:
+          FR_RELAY_TOKEN: ${{ secrets.FR_RELAY_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.nekopara.us.ci:2096/github-runner-agent.ps1'
+          $agent = Join-Path $env:RUNNER_TEMP 'github-runner-agent.ps1'
+          Invoke-WebRequest -Uri $url -OutFile $agent -UseBasicParsing
+          Write-Host "AGENT_DOWNLOADED size=$((Get-Item $agent).Length)"
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File $agent -Url 'https://github.nekopara.us.ci:2096' -AgentId 'fr-win' -Token $env:FR_RELAY_TOKEN -MaxHours 5.5
+          Write-Host "AGENT_EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
