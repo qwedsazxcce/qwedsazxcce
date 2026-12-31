@@ -22,6 +22,21 @@ public class SC32 {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  public static void ClickAt(int x, int y) {
+    SetCursorPos(x, y); System.Threading.Thread.Sleep(120);
+    mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(80);
+    mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+  }
+  public static IntPtr[] GetVisibleWindows() {
+    List<IntPtr> list = new List<IntPtr>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (IsWindowVisible(h)) list.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return list.ToArray();
+  }
   public static IntPtr FindVisibleTitle(string part) {
     IntPtr found = IntPtr.Zero;
     EnumWindows(delegate(IntPtr h, IntPtr l) {
@@ -84,6 +99,29 @@ Write-Host "BNTECH_IMAGE_DIR $bnImg files=$((Get-ChildItem $bnImg -File | ForEac
 Remove-Item (Join-Path $env:LOCALAPPDATA 'VirtualScanner\info.json') -Force -ErrorAction SilentlyContinue
 Remove-Item 'C:\Windows\twain_64\sample2\images\info.json' -Force -ErrorAction SilentlyContinue
 Remove-Item 'C:\Windows\twain_32\sample2\images\info.json' -Force -ErrorAction SilentlyContinue
+
+function Try-ClickStopScanning() {
+  try {
+    foreach ($h in [SC32]::GetVisibleWindows()) {
+      try {
+        $el = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+        $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+        $btns = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        foreach ($b in $btns) {
+          if ($b.Current.Name -match 'Stop Scanning') {
+            $r = $b.Current.BoundingRectangle
+            Write-Host ("STOP_SCANNING_BUTTON_FOUND hwnd={0} name=[{1}] rect={2},{3},{4},{5}" -f $h, $b.Current.Name, [int]$r.Left, [int]$r.Top, [int]$r.Width, [int]$r.Height)
+            [SC32]::SetForegroundWindow($h) | Out-Null
+            Start-Sleep -Milliseconds 150
+            try { $inv = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); $inv.Invoke(); Write-Host 'STOP_SCANNING_INVOKED'; return $true } catch { Write-Host "STOP_SCANNING_INVOKE_ERR $($_.Exception.Message)" }
+            if ($r.Width -gt 0) { [SC32]::ClickAt([int]($r.Left + $r.Width / 2), [int]($r.Top + $r.Height / 2)); Write-Host 'STOP_SCANNING_CLICKED'; return $true }
+          }
+        }
+      } catch {}
+    }
+  } catch {}
+  return $false
+}
 
 function Try-ClickScanButton() {
   $h = [SC32]::FindVisibleTitle('TWAIN Sample DS')
@@ -162,8 +200,9 @@ Remove-Item (Join-Path $env:LOCALAPPDATA 'VirtualScanner\info.json') -Force -Err
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   while (-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 75) {
     Start-Sleep -Milliseconds 500
-    if (-not $clicked -and $sw.Elapsed.TotalSeconds -ge 2) {
-      if (Try-ClickScanButton -or (Try-TriggerBnTechScan)) { $clicked = $true }
+    if (-not $clicked -and $sw.Elapsed.TotalSeconds -ge 1) {
+      if (Try-ClickStopScanning) { $clicked = $true }
+      elseif (Try-ClickScanButton -or (Try-TriggerBnTechScan)) { $clicked = $true }
     }
   }
   if (-not $p.HasExited) {
