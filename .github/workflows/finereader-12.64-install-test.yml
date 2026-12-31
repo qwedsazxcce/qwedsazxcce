@@ -160,6 +160,6 @@ jobs:
         with:
           name: finereader-install-test
           path: |
-            test_out\**
-            ${{ runner.temp }}\fr_test\install.log
+            test_out/
+            ${{ runner.temp }}/fr_test/install.log
           if-no-files-found: warn

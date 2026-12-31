@@ -64,6 +64,37 @@ function SetEditByTop($rootEl,$targetTop,$value,$tag){
   }
   Write-Host "SETEDIT $tag FAILED"; return $false
 }
+
+function DumpAllWindows($procId,$tag){
+  Write-Host "=== WINDOWS $tag ==="
+  try{
+    $cond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$procId)
+    $tops=[System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,$cond)
+    foreach($w in $tops){
+      try{
+        Write-Host "TOPLVL [$($w.Current.ControlType.ProgrammaticName)] name=[$($w.Current.Name)] class=[$($w.Current.ClassName)] rect=$($w.Current.BoundingRectangle) enabled=$($w.Current.IsEnabled) offscreen=$($w.Current.IsOffscreen)"
+        $n=0
+        foreach($e in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)){
+          try{ $nm=$e.Current.Name; if($nm){ Write-Host "  EL [$($e.Current.ControlType.ProgrammaticName)] name=[$nm] enabled=$($e.Current.IsEnabled) rect=$($e.Current.BoundingRectangle) offscreen=$($e.Current.IsOffscreen)"; $n++ } }catch{}
+          if($n -ge 120){ break }
+        }
+      }catch{}
+    }
+  }catch{ Write-Host "DUMPWIN_ERR $($_.Exception.Message)" }
+}
+function DumpHotFolderLogs($tag){
+  Write-Host "=== HF LOGS $tag ==="
+  $hfLogDir=Join-Path $env:LOCALAPPDATA 'ABBYY\FineReader\16\HotFolder'
+  if(Test-Path $hfLogDir){
+    $dest=Join-Path $root 'hotfolder_logs'; New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    foreach($f in Get-ChildItem $hfLogDir -Recurse -File -ErrorAction SilentlyContinue){
+      Write-Host "HFLOGFILE $($f.FullName) size=$($f.Length)"
+      $dst=Join-Path $dest ($tag+'_'+$f.Name); Copy-Item $f.FullName $dst -Force -ErrorAction SilentlyContinue
+      if($f.Length -lt 200000){ try{ Write-Host "--- $($f.Name) ---"; Get-Content $f.FullName -Tail 80 -ErrorAction SilentlyContinue }catch{} }
+    }
+  } else { Write-Host "NO_HF_LOG_DIR $hfLogDir" }
+}
+
 Get-Process -Name msedge,HotFolder,FineReader -ErrorAction SilentlyContinue | ForEach-Object { try{$_.Kill()}catch{} }
 Start-Sleep -Seconds 1
 $p=$null
@@ -87,8 +118,13 @@ try {
   SetEditByTop $rootEl 489 'HFResult' 'FILE_NAME' | Out-Null; Start-Sleep -Milliseconds 500
   Shot 'hf_config.png' | Out-Null
   if(-not (ClickName $rootEl 'Create Task')){ Write-Host 'CLICK CreateTask by coords'; [W11]::Click(765,626) }
-  Start-Sleep -Seconds 2
+  Start-Sleep -Seconds 3
   Shot 'hf_created.png' | Out-Null
+  DumpAllWindows $p.Id 'after_create'
+  DumpHotFolderLogs 'after_create'
+  # 选中新建的任务，若 Start Now 可用则立即运行
+  $taskItem=FindName $rootEl 'My Task'
+  if($taskItem){ try{ Write-Host "SELECT_TASK rect=$($taskItem.Current.BoundingRectangle)"; $r=$taskItem.Current.BoundingRectangle; [W11]::Click([int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2)); Start-Sleep -Seconds 1 }catch{} }
   Write-Host '=== UIA AFTER CREATE ==='
   foreach($e in $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)){ try{ $nm=$e.Current.Name; if($nm -match 'Start Now|Start on Schedule|My Task|Hot Folder|Run once|Stop|Log|Error'){ Write-Host "UI [$(($e.Current.ControlType.ProgrammaticName))] name=[$nm] rect=$($e.Current.BoundingRectangle) enabled=$($e.Current.IsEnabled)" } }catch{} }
   $sn=FindName $rootEl 'Start Now'
@@ -101,6 +137,8 @@ try {
     if($i -eq 10 -or $i -eq 30){ Shot ("hf_wait${i}.png") | Out-Null }
   }
   Shot 'hf_final.png' | Out-Null
+  DumpAllWindows $p.Id 'final'
+  DumpHotFolderLogs 'final'
   Write-Host '=== OUTPUT FILES ==='
   $files=@(Get-ChildItem $outDir -Recurse -File -ErrorAction SilentlyContinue)
   if($files.Count -eq 0){ Write-Host 'NO_OUTPUT_FILES' } else {
