@@ -21,6 +21,9 @@ public class W11 {
  public static void Click(int x,int y){ SetCursorPos(x,y); System.Threading.Thread.Sleep(180); mouse_event(2,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(70); mouse_event(4,0,0,0,UIntPtr.Zero); }
  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X; public int Y; }
+ [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT pt);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+ public static uint WindowPidAt(int x,int y){ POINT pt; pt.X=x; pt.Y=y; IntPtr h=WindowFromPoint(pt); uint pid=0; GetWindowThreadProcessId(h,out pid); return pid; }
  public static void ClickScreenPoint(IntPtr hWnd,int sx,int sy){ POINT pt; pt.X=sx; pt.Y=sy; ScreenToClient(hWnd,ref pt); IntPtr lp=(IntPtr)(((pt.Y & 0xffff)<<16)|(pt.X & 0xffff)); PostMessage(hWnd,0x0200,IntPtr.Zero,lp); System.Threading.Thread.Sleep(60); PostMessage(hWnd,0x0201,(IntPtr)1,lp); System.Threading.Thread.Sleep(100); PostMessage(hWnd,0x0202,IntPtr.Zero,lp); }
  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
  public static int CloseWindows(string part){ int n=0; EnumWindows(delegate(IntPtr h, IntPtr l){ if(IsWindowVisible(h)){ StringBuilder s=new StringBuilder(512); GetWindowText(h,s,512); if(s.ToString().IndexOf(part,StringComparison.OrdinalIgnoreCase)>=0){ PostMessage(h,0x0010,IntPtr.Zero,IntPtr.Zero); n++; } } return true; }, IntPtr.Zero); return n; }
@@ -135,9 +138,16 @@ try {
     }catch{}
   }
   if(-not $clickedCreate){
-    $dlg=FindName $rootEl 'Task Settings'
-    if($dlg){ try{ $dh=[IntPtr]$dlg.Current.NativeWindowHandle; Write-Host "TASK_SETTINGS_HWND=$dh"; [W11]::SetCursorPos(765,626); Start-Sleep -Milliseconds 200; [W11]::ClickScreenPoint($dh,765,626); Write-Host 'CLICK CreateTask via dialog message' }catch{ Write-Host "CREATE_DLG_CLICK_FAIL $($_.Exception.Message)" } }
-    else { Write-Host 'TASK_SETTINGS_NOT_FOUND'; [W11]::Click(765,626) }
+    $safe=$false
+    for($wt=0;$wt -lt 45;$wt++){
+      $wp=[W11]::WindowPidAt(765,626)
+      if($wp -eq [uint32]$p.Id){ $safe=$true; break }
+      Write-Host "CREATE_BTN_OVERLAY pid=$wp waitSec=$wt"
+      Start-Sleep -Seconds 1
+    }
+    Write-Host "CREATE_BTN_READY=$safe"
+    [W11]::Click(765,626)
+    Write-Host 'CLICK CreateTask physical'
   }
   Start-Sleep -Seconds 3
   Shot 'hf_created.png' | Out-Null
