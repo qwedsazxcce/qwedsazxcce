@@ -140,6 +140,26 @@ jobs:
           Get-ChildItem -Path $dir -Filter *.exe -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "EXE_INVENTORY {0}" -f $_.Name } | Set-Content -Encoding utf8 (Join-Path $out 'exe_names.txt')
           Get-Content $inv
 
+      - name: Install TWAIN DSM and virtual TWAIN scanner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $tmp = Join-Path $env:RUNNER_TEMP 'virtual_scanner'
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          Invoke-WebRequest -Uri 'https://github.com/twain/twain-dsm/releases/download/v2.5.1/dsm_020501.zip' -OutFile (Join-Path $tmp 'dsm.zip')
+          Expand-Archive -Path (Join-Path $tmp 'dsm.zip') -DestinationPath (Join-Path $tmp 'dsm') -Force
+          Copy-Item (Join-Path $tmp 'dsm\dsm_020501\windows\64\TWAINDSM.dll') 'C:\Windows\System32\TWAINDSM.dll' -Force
+          Copy-Item (Join-Path $tmp 'dsm\dsm_020501\windows\32\TWAINDSM.dll') 'C:\Windows\SysWOW64\TWAINDSM.dll' -Force
+          Write-Host "TWAIN_DSM64=$((Get-Item 'C:\Windows\System32\TWAINDSM.dll').Length) TWAIN_DSM32=$((Get-Item 'C:\Windows\SysWOW64\TWAINDSM.dll').Length)"
+          Invoke-WebRequest -Uri 'https://github.com/yushulx/virtual-scanner/releases/download/v1.1.0/VirtualScannerSetup-1.1.0.exe' -OutFile (Join-Path $tmp 'setup.exe')
+          $p = Start-Process -FilePath (Join-Path $tmp 'setup.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          Write-Host "VIRTUAL_SCANNER_SETUP_EXIT=$($p.ExitCode)"
+          foreach ($d in @('C:\Windows\twain_64\sample2', 'C:\Windows\twain_32\sample2')) {
+            if (Test-Path $d) { Write-Host "SCANNER_INSTALLED $d files=$((Get-ChildItem $d -File | ForEach-Object { $_.Name }) -join ',')" }
+            else { Write-Host "SCANNER_DIR_MISSING $d" }
+          }
+
       - name: Component 1 - FineReaderOCR export formats, inputs and language packs
         continue-on-error: true
         shell: powershell
@@ -181,6 +201,14 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File tools\fr_screenshotreader_test.ps1 -Verbose 2>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'test_out\ssr_output.txt')
           Write-Host "SSR_SCRIPT_EXIT=$LASTEXITCODE"
 
+      - name: Component 6 - Virtual TWAIN scanner and FineReaderOCR /scan
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\fr_virtual_scanner_test.ps1 -Verbose 2>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'test_out\scanner_output.txt')
+          Write-Host "SCANNER_SCRIPT_EXIT=$LASTEXITCODE"
+
       - name: Summarize component results
         if: always()
         shell: pwsh
@@ -204,6 +232,7 @@ jobs:
           if (-not $hfOk) { $allOk = $false }
           if (-not (Check-Text 'gui_image_output.txt' 'FineReader-GUI-open-image' 'GUI_IMAGE_STATUS=PASS')) { $allOk = $false }
           if (-not (Check-Text 'ssr_output.txt' 'ScreenshotReader-capture-OCR' 'SSR_STATUS=PASS')) { $allOk = $false }
+          if (-not (Check-Text 'scanner_output.txt' 'Virtual-TWAIN-scanner-scan' 'VIRTUAL_SCANNER_STATUS=PASS')) { $allOk = $false }
           $inv = Join-Path $root 'exe_names.txt'
           if (Test-Path $inv) { Write-Host '=== INSTALLED EXES ==='; Get-Content $inv | ForEach-Object { Write-Host $_ } }
           if ($allOk) { Write-Host 'ALL_COMPONENTS_STATUS=PASS' } else { Write-Host 'ALL_COMPONENTS_STATUS=FAIL'; exit 1 }
