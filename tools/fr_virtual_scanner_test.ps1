@@ -203,6 +203,11 @@ Remove-Item (Join-Path $env:LOCALAPPDATA 'VirtualScanner\info.json') -Force -Err
     if (-not $clicked -and $sw.Elapsed.TotalSeconds -ge 1) {
       if (Try-ClickStopScanning) { $clicked = $true }
       elseif (Try-ClickScanButton -or (Try-TriggerBnTechScan)) { $clicked = $true }
+      elseif ($sw.Elapsed.TotalSeconds -ge 3) {
+        [SC32]::ClickAt(598, 430)
+        Write-Host "FALLBACK_STOP_SCANNING_CLICK 598,430 at=$([math]::Round($sw.Elapsed.TotalSeconds,1))s"
+        $clicked = $true
+      }
     }
   }
   if (-not $p.HasExited) {
