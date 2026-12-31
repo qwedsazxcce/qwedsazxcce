@@ -1,0 +1,219 @@
+name: finereader-12.64-component-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  install-test:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout tools
+        uses: actions/checkout@v4
+
+      - name: Download installer from temporary draft release asset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'fr_test'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'ABBYY_FineReader_PDF_16.26.12036.0.exe'
+          $assetId = '973099449'
+          $url = "https://api.github.com/repos/${{ github.repository }}/releases/assets/$assetId"
+          Write-Host "Downloading asset $assetId ..."
+          & curl.exe -sS -L --fail --connect-timeout 30 --max-time 1800 --retry 3 -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/octet-stream" -o $exe $url
+          Write-Host "curl exit=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          $fi = Get-Item $exe
+          $h = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          Write-Host "INSTALLER_OK size=$($fi.Length) sha256=$h"
+          if ($fi.Length -ne 1899844824) { throw "unexpected size $($fi.Length)" }
+          if ($h -ne '0293f38746dd27c1ef824f2be7513b71f33c9e8ddd75952f40eb64688ed85150') { throw "unexpected hash $h" }
+
+      - name: Silent install FineReader 16.26.12036.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP 'fr_test'
+          $exe = Join-Path $dir 'ABBYY_FineReader_PDF_16.26.12036.0.exe'
+          $log = Join-Path $dir 'install.log'
+          Write-Host '=== OS ==='
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber | Format-List
+          Write-Host '=== disk before ==='
+          Get-PSDrive C | Select-Object Used,Free | Format-List
+          Write-Host '=== start installer ==='
+          $p = Start-Process -FilePath $exe -ArgumentList @('/install','/quiet','/norestart','/log', $log) -PassThru
+          $deadline = (Get-Date).AddMinutes(45)
+          while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 10 }
+          if (-not $p.HasExited) { Write-Host 'INSTALL_TIMEOUT'; try { $p.Kill() } catch {} } else { Write-Host "INSTALL_EXIT=$($p.ExitCode)" }
+          Start-Sleep -Seconds 8
+          Write-Host '=== processes ==='
+          Get-Process | Where-Object { $_.Name -match 'FineReader|ABBYY|msiexec|setup' } | Select-Object Name,Id,MainWindowTitle | Format-Table -AutoSize
+          Write-Host '=== install log tail ==='
+          if (Test-Path $log) { Get-Content $log -Tail 100 }
+          Write-Host '=== find FineReader.exe ==='
+          $found = @()
+          foreach ($root in @('C:\Program Files','C:\Program Files (x86)')) {
+            $found += Get-ChildItem -Path $root -Filter 'FineReader.exe' -Recurse -ErrorAction SilentlyContinue
+          }
+          $found | ForEach-Object { Write-Host "FOUND_EXE $($_.FullName) size=$($_.Length) version=$($_.VersionInfo.FileVersion)" }
+          Write-Host '=== uninstall entries ==='
+          foreach ($r in @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
+            Get-ItemProperty $r -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'ABBYY|FineReader' } | ForEach-Object { Write-Host "UNINSTALL $($_.DisplayName) | $($_.InstallLocation) | $($_.DisplayVersion)" }
+          }
+          $main = $found | Where-Object { $_.FullName -notmatch '\\Temp\\' } | Select-Object -First 1
+          if ($null -eq $main) { throw 'FineReader.exe not found after install' }
+          $main.Directory.FullName | Out-File -Encoding ascii (Join-Path $env:RUNNER_TEMP 'fr_dir.txt')
+          Get-PSDrive C | Select-Object Used,Free | Format-List
+          exit 0
+
+      - name: Check and patch with new 12.64 patcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = (Get-Content (Join-Path $env:RUNNER_TEMP 'fr_dir.txt') -Raw).Trim()
+          Write-Host "INSTALL_DIR=$dir"
+          $names = 'FineReader.exe','productlicensing.dll','finereaderocr.exe','HotFolder.exe','comparator.exe','screenshotreader.exe','fineobj.dll','HFEngine.dll'
+          Write-Host '=== files before patch ==='
+          foreach ($n in $names) {
+            $f = Join-Path $dir $n
+            if (Test-Path $f) {
+              $h = (Get-FileHash -Algorithm MD5 $f).Hash.ToLower()
+              Write-Host ("PRE {0} size={1} md5={2} ver={3}" -f $n, (Get-Item $f).Length, $h, (Get-Item $f).VersionInfo.FileVersion)
+            } else { Write-Host "PRE $n MISSING" }
+          }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'test_out'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $patcher = Join-Path $env:GITHUB_WORKSPACE 'tools\FineReaderPatch_12.64.exe'
+          $checkLog = Join-Path $out 'fr_check.log'
+          $arg1 = "--cli --dir `"$dir`" --check --log `"$checkLog`""
+          $p1 = Start-Process -FilePath $patcher -ArgumentList $arg1 -Wait -PassThru -WindowStyle Hidden
+          Write-Host "CHECK_EXIT=$($p1.ExitCode)"
+          if (Test-Path $checkLog) { Get-Content $checkLog -Raw }
+          if ($p1.ExitCode -ne 0) { throw 'patcher check failed' }
+          $patchLog = Join-Path $out 'fr_patch.log'
+          $arg2 = "--cli --dir `"$dir`" --patch --log `"$patchLog`""
+          $p2 = Start-Process -FilePath $patcher -ArgumentList $arg2 -Wait -PassThru -WindowStyle Hidden
+          Write-Host "PATCH_EXIT=$($p2.ExitCode)"
+          if (Test-Path $patchLog) { Get-Content $patchLog -Raw }
+          if ($p2.ExitCode -ne 0) { throw 'patcher patch failed' }
+          Write-Host '=== files after patch ==='
+          $expected = @{
+            'FineReader.exe' = '97450cf94edeb28dda36e6638fc91d54'
+            'productlicensing.dll' = 'fe12820b76f6b56b9fc4c31c3a1ef677'
+            'finereaderocr.exe' = 'a60ebd1a93289652bcac95c028d642f6'
+            'HotFolder.exe' = '062c9661e0ace14b6e285297164666a5'
+            'comparator.exe' = '6017824049d8fbe51f57b56829050b5d'
+            'screenshotreader.exe' = '8e2cb8a52b2cf4cb10c4469aa0b7437e'
+            'fineobj.dll' = 'e4b8b23a5199f8a7beee8967300ae7be'
+            'HFEngine.dll' = '13e5272623e1338ed4aa26b9ccddc699'
+          }
+          $bad = 0
+          foreach ($n in $names) {
+            $f = Join-Path $dir $n
+            $h = (Get-FileHash -Algorithm MD5 $f).Hash.ToLower()
+            $exp = $expected[$n]
+            $ok = ($h -eq $exp)
+            Write-Host ("POST {0} size={1} md5={2} expected={3} ok={4}" -f $n, (Get-Item $f).Length, $h, $exp, $ok)
+            if (-not $ok) { $bad++ }
+          }
+          if ($bad -gt 0) { throw "post-patch hash mismatch count=$bad" }
+          exit 0
+
+      - name: Inventory installed executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = (Get-Content (Join-Path $env:RUNNER_TEMP 'fr_dir.txt') -Raw).Trim()
+          $out = Join-Path $env:GITHUB_WORKSPACE 'test_out'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $inv = Join-Path $out 'installed_exes.txt'
+          "INSTALL_DIR=$dir" | Out-File -Encoding utf8 $inv
+          Get-ChildItem -Path $dir -Filter *.exe -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
+            $line = "EXE {0} size={1} ver={2}" -f $_.Name, $_.Length, $_.VersionInfo.FileVersion
+            Write-Host $line
+            $line | Out-File -Append -Encoding utf8 $inv
+          }
+          Get-ChildItem -Path $dir -Filter *.exe -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "EXE_INVENTORY {0}" -f $_.Name } | Set-Content -Encoding utf8 (Join-Path $out 'exe_names.txt')
+          Get-Content $inv
+
+      - name: Component 1 - FineReaderOCR export formats, inputs and language packs
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\fr_cli_formats_test.ps1 -Verbose 2>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'test_out\cli_formats_output.txt')
+          Write-Host "CLI_FORMATS_SCRIPT_EXIT=$LASTEXITCODE"
+
+      - name: Component 2 - Comparator and CLI OCR regression
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\fr_regression_test.ps1 -Verbose 2>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'test_out\regression_output.txt')
+          Write-Host "REGRESSION_SCRIPT_EXIT=$LASTEXITCODE"
+
+      - name: Component 3 - HotFolder three-page GUI regression
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\fr_hotfolder_test.ps1 -Verbose 2>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'test_out\hotfolder_output.txt')
+          Write-Host "HOTFOLDER_SCRIPT_EXIT=$LASTEXITCODE"
+
+      - name: Component 4 - FineReader GUI launch and open image smoke test
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\fr_gui_image_test.ps1 -Verbose 2>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'test_out\gui_image_output.txt')
+          Write-Host "GUI_IMAGE_SCRIPT_EXIT=$LASTEXITCODE"
+          Get-Process -Name FineReader -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+
+      - name: Component 5 - Screenshot Reader launch and OCR capture test
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\fr_screenshotreader_test.ps1 -Verbose 2>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'test_out\ssr_output.txt')
+          Write-Host "SSR_SCRIPT_EXIT=$LASTEXITCODE"
+
+      - name: Summarize component results
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'test_out'
+          $allOk = $true
+          Write-Host '=== COMPONENT SUMMARY ==='
+          function Check-Text($file, $label, $pattern, $forbid) {
+            $p = Join-Path $root $file
+            if (-not (Test-Path $p)) { Write-Host "COMPONENT $label FAIL missing_file=$file"; return $false }
+            $t = Get-Content $p -Raw -ErrorAction SilentlyContinue
+            $ok = ($t -match $pattern)
+            if ($forbid -and $t -match $forbid) { $ok = $false }
+            if ($ok) { Write-Host "COMPONENT $label PASS" } else { Write-Host "COMPONENT $label FAIL pattern=$pattern" }
+            return $ok
+          }
+          if (-not (Check-Text 'cli_formats_output.txt' 'FineReaderOCR-formats-inputs-languages' 'COMPONENT FineReaderOCR status=PASS')) { $allOk = $false }
+          if (-not (Check-Text 'regression_output.txt' 'Comparator-CLI-regression' 'REGRESSION_FAILURES=0')) { $allOk = $false }
+          $hfOk = Check-Text 'hotfolder_output.txt' 'HotFolder-three-page-export' 'OUTPUT_FOUND_AFTER=' 'NO_OUTPUT_FILES|HOTFOLDER_TEXT_CHECK_FAIL'
+          if (-not $hfOk) { $allOk = $false }
+          if (-not (Check-Text 'gui_image_output.txt' 'FineReader-GUI-open-image' 'GUI_IMAGE_STATUS=PASS')) { $allOk = $false }
+          if (-not (Check-Text 'ssr_output.txt' 'ScreenshotReader-capture-OCR' 'SSR_STATUS=PASS')) { $allOk = $false }
+          $inv = Join-Path $root 'exe_names.txt'
+          if (Test-Path $inv) { Write-Host '=== INSTALLED EXES ==='; Get-Content $inv | ForEach-Object { Write-Host $_ } }
+          if ($allOk) { Write-Host 'ALL_COMPONENTS_STATUS=PASS' } else { Write-Host 'ALL_COMPONENTS_STATUS=FAIL'; exit 1 }
+
+      - name: Upload component test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: finereader-component-test
+          path: |
+            test_out/
+            ${{ runner.temp }}/fr_test/install.log
+          if-no-files-found: warn
