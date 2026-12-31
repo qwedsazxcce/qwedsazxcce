@@ -120,6 +120,25 @@ function Try-ClickScanButton() {
   return $false
 }
 
+function Try-TriggerBnTechScan() {
+  try {
+    $ports = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort -Unique
+    foreach ($port in $ports) {
+      try {
+        $r = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:{0}/" -f $port) -TimeoutSec 2
+        if ($r.Content -match 'BN Tech Virtual Scanner') {
+          Write-Host "BNTECH_SETTINGS_UI_FOUND port=$port"
+          $u = "http://127.0.0.1:$port/submit?action=scan&pixeltype=2&resolution=300&pagesize=0&pagefillmode=0&rotation=0&flip=0&brightness=0&contrast=0&fileformat=0&transfermode=0&outputdir=&outputfilename="
+          Invoke-WebRequest -UseBasicParsing -Uri $u -TimeoutSec 3 | Out-Null
+          Write-Host "BNTECH_SCAN_SUBMITTED port=$port"
+          return $true
+        }
+      } catch {}
+    }
+  } catch {}
+  return $false
+}
+
 $candidates = @('BN Tech Virtual Scanner', 'Windows Virtual Scanner', 'SAMPLE Data Source', 'SampleDS01')
 $passed = $false
 $lastText = ''
@@ -144,11 +163,21 @@ Remove-Item (Join-Path $env:LOCALAPPDATA 'VirtualScanner\info.json') -Force -Err
   while (-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt 75) {
     Start-Sleep -Milliseconds 500
     if (-not $clicked -and $sw.Elapsed.TotalSeconds -ge 2) {
-      if (Try-ClickScanButton) { $clicked = $true }
+      if (Try-ClickScanButton -or (Try-TriggerBnTechScan)) { $clicked = $true }
     }
   }
   if (-not $p.HasExited) {
     Write-Host "SCAN_ATTEMPT[$idx] TIMEOUT clicked=$clicked"
+    try {
+      Add-Type -AssemblyName System.Windows.Forms
+      Add-Type -AssemblyName System.Drawing
+      $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+      $bmpT = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+      $gT = [System.Drawing.Graphics]::FromImage($bmpT)
+      $gT.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmpT.Size)
+      $gT.Dispose(); $bmpT.Save((Join-Path $outDir ("timeout_{0}.png" -f $idx))); $bmpT.Dispose()
+      Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { Write-Host ("WINDOW pid={0} name={1} title=[{2}]" -f $_.Id, $_.ProcessName, $_.MainWindowTitle) }
+    } catch { Write-Host "TIMEOUT_DIAG_ERR $($_.Exception.Message)" }
     try { $p.Kill() } catch {}
     break
   }
