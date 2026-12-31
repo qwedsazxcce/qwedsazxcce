@@ -123,7 +123,24 @@ try {
   SetEditByTop $rootEl 489 'HFResult' 'FILE_NAME' | Out-Null; Start-Sleep -Milliseconds 500
   Shot 'hf_config.png' | Out-Null
   $toast=[W11]::CloseWindows('Startup App Notification'); Write-Host "TOAST_CLOSED=$toast"; Start-Sleep -Milliseconds 800
-  if(-not (ClickName $rootEl 'Create Task')){ Write-Host 'CLICK CreateTask by window message'; [W11]::ClickScreenPoint($h,765,626) }
+  $clickedCreate=$false
+  foreach($e in $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)){
+    try{
+      $nm=$e.Current.Name
+      if($nm -match '(?i)^Create\s*Task$'){
+        $r=$e.Current.BoundingRectangle
+        Write-Host "FOUND CreateTask ctrl=$($e.Current.ControlType.ProgrammaticName) rect=$r enabled=$($e.Current.IsEnabled)"
+        try{ $inv=$e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); $inv.Invoke(); Write-Host 'CLICK CreateTask via UIA Invoke'; $clickedCreate=$true; break }catch{ Write-Host "CREATE_INVOKE_FAIL $($_.Exception.Message)" }
+      }
+    }catch{}
+  }
+  if(-not $clickedCreate){
+    $dlg=FindName $rootEl 'Task Settings'
+    if($dlg){ try{ $dh=[IntPtr]$dlg.Current.NativeWindowHandle; Write-Host "TASK_SETTINGS_HWND=$dh"; [W11]::SetForegroundWindow($dh)|Out-Null }catch{} }
+    Start-Sleep -Milliseconds 400
+    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Write-Host 'CLICK CreateTask via ENTER'
+  }
   Start-Sleep -Seconds 3
   Shot 'hf_created.png' | Out-Null
   DumpAllWindows $p.Id 'after_create'
