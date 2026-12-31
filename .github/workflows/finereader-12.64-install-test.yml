@@ -109,7 +109,7 @@ jobs:
             'comparator.exe' = '6017824049d8fbe51f57b56829050b5d'
             'screenshotreader.exe' = '8e2cb8a52b2cf4cb10c4469aa0b7437e'
             'fineobj.dll' = 'e4b8b23a5199f8a7beee8967300ae7be'
-            'HFEngine.dll' = '6e2105025bdf94faffc76137fc095fd7'
+            'HFEngine.dll' = '13e5272623e1338ed4aa26b9ccddc699'
           }
           $bad = 0
           foreach ($n in $names) {
